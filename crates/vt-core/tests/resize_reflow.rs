@@ -318,6 +318,10 @@ fn the_primary_screen_is_intact_after_resizing_inside_the_alternate_screen() {
     t.feed(b"alternate");
     t.resize(size(5, 4));
     t.feed(b"\x1b[?1049l");
+    assert_eq!(
+        buffer_rows(&t),
+        ["01234", "56789", "abcde", "fghij", "klmno"]
+    );
     assert_eq!(logical_lines(&t), [LONG]);
     t.resize(size(10, 4));
     assert_eq!(screen_rows(&t)[..3], ["0123456789", "abcdefghij", "klmno"]);
