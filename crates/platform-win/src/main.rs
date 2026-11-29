@@ -355,7 +355,6 @@ struct App {
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     _context: Option<softbuffer::Context<Rc<Window>>>,
     renderer: Renderer,
-    /// The tab on screen. Every other tab's panes wait inside `tabs`.
     panes: Panes,
     tabs: Tabs,
     sidebar: Sidebar,
@@ -718,7 +717,6 @@ impl App {
         }
     }
 
-    /// The process walk runs here, when the user asks, and never on a timer.
     fn close_tab(&mut self, id: TabId, event_loop: &ActiveEventLoop) {
         let shells = self.tabs.shell_pids(&self.panes, id);
         if !process::children_of(&shells).is_empty() {

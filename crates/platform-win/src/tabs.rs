@@ -104,8 +104,6 @@ pub struct Reaped {
     pub switched: bool,
 }
 
-/// Every tab but the one on screen. The active tab's `Panes` lives in the
-/// caller and is swapped with an entry here on every switch.
 pub struct Tabs {
     strip: Strip,
     background: HashMap<TabId, Panes>,
@@ -338,8 +336,6 @@ mod tests {
         }
     }
 
-    /// One PTY-less pane whose title is the tag, so a `Panes` can be told
-    /// apart after it has been swapped around.
     fn tagged(tag: &str) -> Panes {
         let mut p = Panes::new(19, 10);
         p.panes.insert(0, bare(tag));
@@ -362,7 +358,6 @@ mod tests {
         p
     }
 
-    /// Tabs named after `tags`, the last one on screen.
     fn strip_of(tags: &[&str]) -> (Tabs, Panes, Vec<TabId>) {
         let mut tabs = Tabs::new(&dir(tags[0]), None);
         let mut active = tagged(tags[0]);
@@ -378,8 +373,6 @@ mod tests {
         ids
     }
 
-    /// The panes on screen belong to the active tab, and every other tab has
-    /// exactly its own panes waiting.
     fn check(tabs: &Tabs, active: &Panes) {
         assert_eq!(tag(active), tabs.title(tabs.active()), "on screen");
         let hidden = sorted(tabs.background.keys().copied().collect());
@@ -530,8 +523,6 @@ mod tests {
         check(&tabs, &active);
     }
 
-    /// Pumps until `done`, counting the turns that reported output on screen
-    /// and the turns that flagged a hidden tab.
     fn pump_until(
         tabs: &mut Tabs,
         active: &mut Panes,

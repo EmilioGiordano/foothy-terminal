@@ -1008,8 +1008,6 @@ mod tests {
         );
     }
 
-    /// Writes `before` as state.ini, saves one field over it, and returns what
-    /// a restart would load together with the text on disk.
     fn saved_over(tag: &str, before: &str, state: &State, field: Field) -> (State, String) {
         let dir = std::env::temp_dir().join(format!("foothy-test-sidebar-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);

@@ -105,7 +105,6 @@ impl Panes {
         self.cwd = cwd;
     }
 
-    /// An empty set for another tab: same prompt and metrics, its own tree.
     pub fn sibling(&self, cwd: Option<PathBuf>) -> Self {
         Self {
             prompt: self.prompt.clone(),

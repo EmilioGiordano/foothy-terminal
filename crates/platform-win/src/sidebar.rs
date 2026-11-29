@@ -339,7 +339,6 @@ mod tests {
             Rect::new(title.x, title.y + self.cell.1, title.w, self.cell.1)
         }
 
-        /// A pixel of the row no glyph can reach: inside the right inset.
         fn bare(&self, row: Rect) -> u32 {
             self.at(row.x + row.w - 2.0, row.y + row.h - 2.0)
         }
@@ -354,8 +353,6 @@ mod tests {
             out
         }
 
-        /// Untouched pixels on the left, top, right and bottom of whatever is
-        /// drawn over `bg` inside `r`.
         fn margins(&self, r: Rect, bg: u32) -> (usize, usize, usize, usize) {
             let (x0, y0, x1, y1) = (px(r.x), px(r.y), px(r.x + r.w), px(r.y + r.h));
             let mut ink = Vec::new();
