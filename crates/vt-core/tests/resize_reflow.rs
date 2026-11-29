@@ -129,8 +129,7 @@ fn growing_rejoins_a_line_that_was_split_by_the_old_width() {
     let mut t = terminal(10, 5);
     t.feed(LONG.as_bytes());
     t.resize(size(30, 5));
-    assert_eq!(screen_rows(&t)[0], LONG);
-    assert_eq!(screen_rows(&t)[1], "");
+    assert_eq!(screen_rows(&t), [LONG, "", "", "", ""]);
 }
 
 #[test]
@@ -138,8 +137,7 @@ fn growing_does_not_join_lines_ended_by_a_newline() {
     let mut t = terminal(10, 5);
     t.feed(b"abcdefghij\r\nsecond");
     t.resize(size(30, 5));
-    assert_eq!(screen_rows(&t)[0], "abcdefghij");
-    assert_eq!(screen_rows(&t)[1], "second");
+    assert_eq!(screen_rows(&t), ["abcdefghij", "second", "", "", ""]);
 }
 
 #[test]
@@ -176,8 +174,7 @@ fn a_line_exactly_the_width_does_not_wrap_into_the_next_row_when_grown() {
     t.feed(b"0123456789");
     t.resize(size(20, 5));
     t.feed(b"X");
-    assert_eq!(screen_rows(&t)[0], "0123456789X");
-    assert_eq!(screen_rows(&t)[1], "");
+    assert_eq!(screen_rows(&t), ["0123456789X", "", "", "", ""]);
 }
 
 #[test]
@@ -209,8 +206,7 @@ fn a_wide_char_that_wrapped_on_its_own_stays_one_line_after_growing() {
     assert_eq!(t.line_text(0), "abcd");
     t.resize(size(8, 5));
     assert_wide_cells_are_paired(&t);
-    assert_eq!(t.line_text(0), "abcd中e");
-    assert_eq!(t.line_text(1), "");
+    assert_eq!(screen_rows(&t), ["abcd中e", "", "", "", ""]);
 }
 
 #[test]
