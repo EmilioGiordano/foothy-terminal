@@ -43,7 +43,6 @@ fn without_trailing_blanks(mut rows: Vec<String>) -> Vec<String> {
     rows
 }
 
-/// Every row of the buffer, scrollback included, as it is laid out.
 fn buffer_rows(t: &Terminal) -> Vec<String> {
     without_trailing_blanks(
         buffer_lines(t)
@@ -52,7 +51,6 @@ fn buffer_rows(t: &Terminal) -> Vec<String> {
     )
 }
 
-/// Every line of the buffer, scrollback included, with wrapped rows joined.
 fn logical_lines(t: &Terminal) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -324,8 +322,7 @@ fn the_primary_screen_is_intact_after_resizing_inside_the_alternate_screen() {
     assert_eq!(screen_rows(&t)[..3], ["0123456789", "abcdefghij", "klmno"]);
 }
 
-// Two columns is alacritty_terminal's MIN_COLUMNS. At one column a wide char
-// reflows forever and allocates until the process dies: never test below two.
+// Below `vt_core::MIN_COLUMNS` the grid is floored, so the test would silently run at two.
 #[test]
 fn the_narrowest_width_holds_a_line_and_grows_back() {
     let mut t = terminal(10, 12);
