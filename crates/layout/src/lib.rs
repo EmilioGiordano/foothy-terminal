@@ -1163,14 +1163,16 @@ mod tests {
         let b = t.split(0, Orientation::Horizontal).unwrap();
         let c = t.split(b, Orientation::Vertical).unwrap();
         let d = t.split(c, Orientation::Vertical).unwrap();
+        assert!(t.resize(d, 0.2));
 
         let l = t.layout(AREA);
-        assert_close(l[&b].h, 50.0);
-        assert_close(l[&c].h, 25.0);
-        assert_close(l[&d].h, 25.0);
+        assert!(
+            l[&d].h > l[&b].h && l[&d].h > l[&c].h,
+            "d must be the tallest"
+        );
 
-        // b is the tallest, so it overlaps 0 most.
-        assert_eq!(t.neighbour(0, Direction::Right, AREA), Some(b));
+        // d is last in tree order, so only the overlap can pick it.
+        assert_eq!(t.neighbour(0, Direction::Right, AREA), Some(d));
     }
 
     #[test]
