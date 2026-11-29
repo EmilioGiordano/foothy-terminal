@@ -85,3 +85,19 @@ fn a_user_initial_color_theme_beats_the_themes_own() {
     assert_eq!(m.settings.initial_variant, Some(Variant::Light));
     assert_eq!(m.resolve(Variant::Dark).colors.background, 0xee_eeee);
 }
+
+#[test]
+fn the_working_directory_merges_and_resolves_like_any_other_setting() {
+    let base = p("working-directory=C:\\base\n");
+    let kept = merge(base.clone(), p("font-size=20\n"));
+    assert_eq!(
+        kept.resolve(Variant::Dark).working_directory.as_deref(),
+        Some("C:\\base")
+    );
+    let won = merge(base, p("working-directory=D:\\over\n"));
+    assert_eq!(
+        won.resolve(Variant::Dark).working_directory.as_deref(),
+        Some("D:\\over")
+    );
+    assert_eq!(p("pad=1\n").resolve(Variant::Dark).working_directory, None);
+}
