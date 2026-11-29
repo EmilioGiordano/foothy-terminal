@@ -409,8 +409,44 @@ impl Tree {
                     self.nodes[c].parent = Some(parent);
                 }
             }
+            self.merge_into_same_axis_parent(parent);
         }
         true
+    }
+
+    // A collapse can promote a branch into a parent of the same orientation;
+    // left nested, its panes would split one share instead of the whole row.
+    fn merge_into_same_axis_parent(&mut self, node: NodeId) {
+        let Some(grand) = self.nodes[node].parent else {
+            return;
+        };
+        let Kind::Branch {
+            orientation: inner,
+            children: promoted,
+            ..
+        } = self.nodes[node].kind.clone()
+        else {
+            return;
+        };
+        let Kind::Branch {
+            orientation: outer,
+            children,
+            flex,
+        } = &mut self.nodes[grand].kind
+        else {
+            return;
+        };
+        if *outer != inner {
+            return;
+        }
+        let at = children.iter().position(|&c| c == node).unwrap();
+        children.splice(at..=at, promoted.iter().copied());
+        flex.splice(at..=at, promoted.iter().map(|_| 0.0));
+        equalize(flex);
+        for &c in &promoted {
+            self.nodes[c].parent = Some(grand);
+        }
+        self.vacant.push(node);
     }
 
     fn insert_beside(&mut self, target_node: NodeId, pane: PaneId, zone: DropZone) {
@@ -808,6 +844,26 @@ mod tests {
         for p in [0, b, c] {
             assert_close(l[&p].w, 100.0 / 3.0);
             assert_close(l[&p].h, 100.0);
+        }
+    }
+
+    #[test]
+    fn a_close_that_leaves_a_row_inside_a_row_flattens_it() {
+        let mut t = Tree::new();
+        let b = t.split(0, Orientation::Horizontal).unwrap();
+        let c = t.split(b, Orientation::Vertical).unwrap();
+        let d = t.split(b, Orientation::Horizontal).unwrap();
+        assert!(t.close(c));
+        let l = t.layout(AREA);
+        assert_eq!(l.len(), 3);
+        for p in [0, b, d] {
+            assert_close(l[&p].w, 100.0 / 3.0);
+            assert_close(l[&p].h, 100.0);
+        }
+        let e = t.split(d, Orientation::Horizontal).unwrap();
+        let l = t.layout(AREA);
+        for p in [0, b, d, e] {
+            assert_close(l[&p].w, 25.0);
         }
     }
 
