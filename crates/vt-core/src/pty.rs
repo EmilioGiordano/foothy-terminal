@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -144,6 +144,18 @@ impl Pty {
         })
     }
 
+    pub fn detached(writer: Box<dyn Write + Send>) -> (Self, Sender<PtyEvent>) {
+        let (tx, rx) = channel();
+        let pty = Self {
+            master: None,
+            writer,
+            rx,
+            exit: Arc::new(Mutex::new(None)),
+            pid: None,
+        };
+        (pty, tx)
+    }
+
     pub fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.writer.write_all(bytes)?;
         self.writer.flush()
@@ -170,6 +182,16 @@ impl Pty {
 
     pub fn process_id(&self) -> Option<u32> {
         self.pid
+    }
+}
+
+impl Write for Pty {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
     }
 }
 
@@ -255,6 +277,40 @@ mod tests {
         assert_eq!(read.bytes, b"a");
         assert!(read.eof);
         assert!(!read.more);
+    }
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_detached_pty_reads_its_sender_and_writes_to_its_writer() {
+        let sink = Shared::default();
+        let (mut pty, tx) = Pty::detached(Box::new(sink.clone()));
+        assert_eq!(pty.process_id(), None);
+        assert!(pty.child_exited().is_none());
+
+        tx.send(PtyEvent::Output(b"in".to_vec())).unwrap();
+        let read = pty.drain(10);
+        assert_eq!(read.bytes, b"in");
+        assert!(!read.eof, "the sender is still alive");
+
+        pty.write(b"one,").unwrap();
+        Write::write_all(&mut pty, b"two").unwrap();
+        assert_eq!(*sink.0.lock().unwrap(), b"one,two");
+
+        drop(tx);
+        assert!(pty.drain(10).eof);
     }
 
     #[test]
