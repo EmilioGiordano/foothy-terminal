@@ -285,3 +285,15 @@ fn defaults_fill_everything_a_file_leaves_out() {
     assert!(c.paste_warning);
     assert!(c.font.is_none());
 }
+
+#[test]
+fn working_directory_is_kept_verbatim_and_only_under_main() {
+    let p = clean("[main]\nworking-directory = ~\\code projects\\x#1\n");
+    assert_eq!(
+        p.settings.working_directory.as_deref(),
+        Some("~\\code projects\\x#1")
+    );
+    assert_eq!(clean("font-size=14\n").settings.working_directory, None);
+    let elsewhere = clean("[colors-dark]\nworking-directory=C:\\x\n");
+    assert_eq!(elsewhere.settings.working_directory, None);
+}

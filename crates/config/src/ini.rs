@@ -186,6 +186,7 @@ fn main_key(out: &mut Partial, key: &str, value: &str) -> Result<(), String> {
             })
         }
         "theme" => s.theme = Some(value.to_string()),
+        "working-directory" => s.working_directory = Some(value.to_string()),
         "initial-color-theme" => {
             s.initial_variant = Some(match value.to_ascii_lowercase().as_str() {
                 "dark" | "1" => Variant::Dark,
