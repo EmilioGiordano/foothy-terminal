@@ -466,9 +466,8 @@ impl App {
         let side_glyphs =
             sidebar::Glyphs::pick(|c| renderer.has_glyph(c), close_glyph, focus_glyph);
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-        let start = std::env::current_dir().ok();
-        let shown = start.clone().or_else(|| home.clone()).unwrap_or_default();
-        let tabs = Tabs::new(&shown, home.as_deref());
+        let start = std::env::current_dir().ok().or_else(|| home.clone());
+        let tabs = Tabs::new(home.clone());
         let sidebar = sidebar_from(&state);
         let nowhere = Rect::new(0.0, 0.0, 0.0, 0.0);
         let side = layout::tabs::geometry(nowhere, sidebar, 1, 0, side_metrics(&renderer));
@@ -476,6 +475,7 @@ impl App {
         let mut panes = Panes::new(header_h, cell_w);
         panes.set_prompt(prompt_command(&cfg, &renderer));
         panes.set_cwd(start);
+        panes.set_host(std::env::var("COMPUTERNAME").ok());
         if let Some(e) = chip_values(&cfg, &renderer).and_then(|t| config_file::save_chip(&t).err())
         {
             log_chip_failure(&e);
@@ -642,11 +642,9 @@ impl App {
         if let Some(note) = note {
             eprintln!("foothy: {note}");
         }
-        let shown = dir.clone().unwrap_or_default();
         let mut fresh = self.panes.sibling(dir);
         fresh.open(0, self.lone_pane_size(), Some(self.waker()));
-        self.tabs
-            .add(&mut self.panes, fresh, &shown, self.home.as_deref());
+        self.tabs.add(&mut self.panes, fresh);
         self.tab_changed();
     }
 
@@ -720,7 +718,7 @@ impl App {
     fn close_tab(&mut self, id: TabId, event_loop: &ActiveEventLoop) {
         let shells = self.tabs.shell_pids(&self.panes, id);
         if !process::children_of(&shells).is_empty() {
-            let question = tabs::close_message(self.tabs.title(id));
+            let question = tabs::close_message(self.tabs.title(&self.panes, id));
             if !chrome::confirm(self.hwnd as _, "Close tab", &question) {
                 return;
             }
@@ -813,9 +811,8 @@ impl App {
             .focused()
             .map(|p| p.term.size())
             .unwrap_or(self.size);
-        if let Some(new) = self.panes.split(zone) {
-            let waker = self.waker();
-            self.panes.open(new, size, Some(waker));
+        let waker = self.waker();
+        if self.panes.split_open(zone, size, Some(waker)).is_some() {
             self.relayout();
             self.redraw_soon();
         }
@@ -1464,7 +1461,7 @@ impl App {
             &mut buffer,
             (w, h),
             &self.side,
-            &self.tabs.items(),
+            &self.tabs.items(&self.panes),
             self.side_hover,
             &self.side_glyphs,
         );

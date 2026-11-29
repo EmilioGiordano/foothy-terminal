@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,7 @@ pub struct Pane {
     /// Order of opening, shown in the header so panes stay distinguishable.
     pub number: usize,
     pub title: String,
+    pub cwd: Option<PathBuf>,
 }
 
 impl Pane {
@@ -62,6 +63,25 @@ fn feed_and_reply(term: &mut Terminal, bytes: &[u8], out: &mut impl Write) {
     }
 }
 
+// The directory is whatever the pane's output claimed. A UNC path is refused:
+// a shell started there would log in to the server the output named.
+fn split_dir(
+    reported: Option<&Path>,
+    fallback: Option<&Path>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let on_a_drive = |dir: &Path| {
+        matches!(
+            dir.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+        )
+    };
+    reported
+        .filter(|dir| on_a_drive(dir) && is_dir(dir))
+        .or(fallback)
+        .map(Path::to_path_buf)
+}
+
 /// Every pane, the tree that arranges them, and which one has the keyboard.
 pub struct Panes {
     pub tree: Tree,
@@ -74,6 +94,7 @@ pub struct Panes {
     /// with the same prompt.
     prompt: Option<String>,
     cwd: Option<PathBuf>,
+    host: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +115,7 @@ impl Panes {
             cell_w,
             prompt: None,
             cwd: None,
+            host: None,
         }
     }
 
@@ -105,9 +127,20 @@ impl Panes {
         self.cwd = cwd;
     }
 
+    pub fn set_host(&mut self, host: Option<String>) {
+        self.host = host;
+    }
+
+    pub fn dir(&self) -> Option<&Path> {
+        self.focused()
+            .and_then(|pane| pane.cwd.as_deref())
+            .or(self.cwd.as_deref())
+    }
+
     pub fn sibling(&self, cwd: Option<PathBuf>) -> Self {
         Self {
             prompt: self.prompt.clone(),
+            host: self.host.clone(),
             cwd,
             ..Self::new(self.header_h, self.cell_w)
         }
@@ -156,12 +189,25 @@ impl Panes {
         id: PaneId,
         size: TermSize,
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
-        mut cmd: CommandBuilder,
+        cmd: CommandBuilder,
     ) {
-        if let Some(cwd) = self.cwd.as_ref() {
-            cmd.cwd(cwd);
+        let dir = self.cwd.clone();
+        self.spawn(id, size, waker, cmd, dir);
+    }
+
+    fn spawn(
+        &mut self,
+        id: PaneId,
+        size: TermSize,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+        mut cmd: CommandBuilder,
+        dir: Option<PathBuf>,
+    ) {
+        if let Some(dir) = dir.as_ref() {
+            cmd.cwd(dir);
         }
-        let term = Terminal::with_cursor(size, CursorShape::Beam);
+        let mut term = Terminal::with_cursor(size, CursorShape::Beam);
+        term.set_local_host(self.host.as_deref());
         // The grid clamps its width, so the shell is born knowing what it took.
         let pty = match Pty::spawn_with_waker(cmd, term.size(), waker) {
             Ok(pty) => Some(pty),
@@ -178,9 +224,34 @@ impl Panes {
                 ending: None,
                 number: self.next_number,
                 title: String::new(),
+                cwd: dir,
             },
         );
         self.next_number += 1;
+    }
+
+    pub fn split_open(
+        &mut self,
+        zone: DropZone,
+        size: TermSize,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<PaneId> {
+        let cmd = self.shell();
+        self.split_with(zone, size, waker, cmd)
+    }
+
+    pub(crate) fn split_with(
+        &mut self,
+        zone: DropZone,
+        size: TermSize,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+        cmd: CommandBuilder,
+    ) -> Option<PaneId> {
+        // Read before `split` moves the focus to a pane that has no directory yet.
+        let dir = split_dir(self.dir(), self.cwd.as_deref(), |d| d.is_dir());
+        let new = self.split(zone)?;
+        self.spawn(new, size, waker, cmd, dir);
+        Some(new)
     }
 
     /// Runs for hidden tabs as well: an unanswered `ESC [ 6 n` or a full pipe
@@ -198,6 +269,9 @@ impl Panes {
             if !read.bytes.is_empty() {
                 out.read = true;
                 feed_and_reply(&mut pane.term, &read.bytes, pty);
+                if let Some(dir) = pane.term.take_cwd() {
+                    pane.cwd = Some(dir);
+                }
                 for event in pane.term.drain_events() {
                     if let TermEvent::Title(t) = event {
                         pane.title = t;
@@ -472,7 +546,13 @@ pub(crate) mod fake {
             ending: None,
             number,
             title: String::new(),
+            cwd: None,
         }
+    }
+
+    pub fn report(dir: &Path) -> Vec<u8> {
+        let path = dir.display().to_string().replace('\\', "/");
+        format!("\x1b]7;file:///{path}\x1b\\").into_bytes()
     }
 
     pub fn wired(number: usize) -> (Pane, Wire) {
@@ -486,7 +566,7 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{bare, wired};
+    use super::fake::{bare, report, wired};
     use super::*;
     use layout::Orientation;
 
@@ -700,6 +780,7 @@ mod tests {
         let mut first = Panes::new(19, 10);
         first.set_prompt(Some("ZW5jb2RlZA==".to_string()));
         first.set_cwd(Some(PathBuf::from(r"C:\one")));
+        first.set_host(Some("this-pc".to_string()));
         first.panes.insert(0, bare(1));
         first.next_number = 2;
 
@@ -707,6 +788,7 @@ mod tests {
         assert_eq!(second.cwd, Some(PathBuf::from(r"C:\two")));
         assert_eq!(first.cwd, Some(PathBuf::from(r"C:\one")));
         assert_eq!((second.header_h, second.cell_w), (19, 10));
+        assert_eq!(second.host.as_deref(), Some("this-pc"));
         assert!(second.is_empty(), "a new tab starts with no panes");
         assert!(!first.is_empty());
         assert_eq!(second.next_number, 1, "panes are numbered per tab");
@@ -731,8 +813,160 @@ mod tests {
         pump_until(&mut p, "the directory to be printed", |p| {
             screen(p, 0).to_lowercase().contains(&wanted)
         });
+        assert_eq!(p.panes[&0].cwd, Some(dir.clone()));
+        assert_eq!(p.dir(), Some(dir.as_path()));
         drop(p);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn the_directory_is_the_focused_panes_and_the_tabs_until_it_has_one() {
+        let mut p = split_panes(Orientation::Horizontal);
+        assert_eq!(p.dir(), None);
+        p.set_cwd(Some(PathBuf::from(r"C:\tab")));
+        assert_eq!(p.dir(), Some(Path::new(r"C:\tab")), "no pane yet");
+
+        let (mut left, wire) = wired(1);
+        left.cwd = Some(PathBuf::from(r"C:\left"));
+        p.panes.insert(0, left);
+        p.panes.insert(1, bare(2));
+        p.focus = 0;
+        assert_eq!(p.dir(), Some(Path::new(r"C:\left")));
+        p.focus = 1;
+        assert_eq!(
+            p.dir(),
+            Some(Path::new(r"C:\tab")),
+            "a pane that never said"
+        );
+
+        wire.say(&report(Path::new(r"C:\moved\on")));
+        assert!(p.pump(Instant::now()).read);
+        assert_eq!(p.dir(), Some(Path::new(r"C:\tab")), "another pane moved");
+        assert_eq!(p.panes[&1].cwd, None);
+        p.focus = 0;
+        assert_eq!(p.dir(), Some(Path::new(r"C:\moved\on")));
+
+        wire.say(b"\x1b]7;file://elsewhere/C:/remote\x1b\\plain text");
+        assert!(p.pump(Instant::now()).read);
+        assert_eq!(
+            p.dir(),
+            Some(Path::new(r"C:\moved\on")),
+            "a report that is refused changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_split_opens_where_the_focused_pane_is_and_not_where_the_tab_started() {
+        let root = std::env::temp_dir().join(format!("foothy-split-{}", std::process::id()));
+        let (tab, moved) = (root.join("tab"), root.join("moved"));
+        std::fs::create_dir_all(&tab).unwrap();
+        std::fs::create_dir_all(&moved).unwrap();
+        let shows = |p: &Panes, id: PaneId, dir: &Path| {
+            screen(p, id)
+                .to_lowercase()
+                .contains(&dir.display().to_string().to_lowercase())
+        };
+
+        let mut p = Panes::new(19, 10);
+        p.set_cwd(Some(tab.clone()));
+        let (mut first, wire) = wired(1);
+        first.cwd = Some(tab.clone());
+        p.panes.insert(0, first);
+        wire.say(&report(&moved));
+        p.pump(Instant::now());
+
+        let size = TermSize::new(200, 10);
+        let second = p
+            .split_with(DropZone::Right, size, None, cmd(&["/D", "/C", "cd"]))
+            .expect("a split");
+        assert_eq!(p.focus, second);
+        assert_eq!(p.panes[&second].cwd, Some(moved.clone()));
+        pump_until(&mut p, "the split to print its directory", |p| {
+            shows(p, second, &moved)
+        });
+
+        p.focus = 0;
+        wire.say(&report(&root.join("gone")));
+        p.pump(Instant::now());
+        assert_eq!(p.dir(), Some(root.join("gone").as_path()));
+        let third = p
+            .split_with(DropZone::Bottom, size, None, cmd(&["/D", "/C", "cd"]))
+            .expect("a split");
+        assert_eq!(
+            p.panes[&third].cwd,
+            Some(tab.clone()),
+            "a directory that is gone must not leave the pane without a shell"
+        );
+        assert!(p.panes[&third].pty.is_some());
+        pump_until(&mut p, "the fallback to print its directory", |p| {
+            shows(p, third, &tab)
+        });
+
+        drop(p);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_split_only_starts_a_shell_in_a_directory_that_is_safe_to_enter() {
+        let tab = Path::new(r"C:\tab");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let exists = |d: &Path| {
+            asked.borrow_mut().push(d.to_path_buf());
+            true
+        };
+        let pick = |reported: &str| split_dir(Some(Path::new(reported)), Some(tab), exists);
+
+        assert_eq!(pick(r"D:\work"), Some(PathBuf::from(r"D:\work")));
+        assert_eq!(*asked.borrow(), [PathBuf::from(r"D:\work")]);
+        asked.borrow_mut().clear();
+
+        for refused in [
+            r"\\evil\share",
+            r"\\evil\share\deep",
+            r"relative\dir",
+            r"\rooted",
+        ] {
+            assert_eq!(pick(refused), Some(tab.to_path_buf()), "{refused}");
+        }
+        assert_eq!(
+            *asked.borrow(),
+            Vec::<PathBuf>::new(),
+            "looking at a share is already a login to its server"
+        );
+
+        let gone = |_: &Path| false;
+        assert_eq!(
+            split_dir(Some(Path::new(r"D:\gone")), Some(tab), gone),
+            Some(tab.to_path_buf())
+        );
+        assert_eq!(split_dir(Some(Path::new(r"D:\gone")), None, gone), None);
+        assert_eq!(split_dir(None, Some(tab), gone), Some(tab.to_path_buf()));
+        assert_eq!(split_dir(None, None, exists), None);
+
+        let share = Path::new(r"\\office\projects");
+        assert_eq!(
+            split_dir(Some(share), Some(share), gone),
+            Some(share.to_path_buf()),
+            "the directory the tab was opened in is the user's own choice"
+        );
+    }
+
+    #[test]
+    fn a_pane_believes_a_report_that_names_this_machine() {
+        let mut p = Panes::new(19, 10);
+        p.set_host(Some("foothy-host-7".to_string()));
+        p.open_with(
+            0,
+            TermSize::new(80, 10),
+            None,
+            cmd(&[
+                "/D",
+                "/C",
+                "echo \x1b]7;file://foothy-host-7/C:/reported/dir\x1b\\",
+            ]),
+        );
+        pump_until(&mut p, "the report", |p| p.panes[&0].cwd.is_some());
+        assert_eq!(p.panes[&0].cwd, Some(PathBuf::from(r"C:\reported\dir")));
     }
 
     #[test]

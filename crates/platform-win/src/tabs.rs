@@ -8,19 +8,26 @@ use layout::tabs::{Strip, TabId};
 use crate::panes::Panes;
 use crate::sidebar::Item;
 
-pub struct Meta {
-    pub title: String,
-    pub path: String,
-    pub activity: bool,
+#[derive(Default)]
+struct Meta {
+    dir: Option<PathBuf>,
+    folder: String,
+    path: String,
+    activity: bool,
 }
 
 impl Meta {
-    fn of(dir: &Path, home: Option<&Path>) -> Self {
-        Self {
-            title: folder_name(dir),
-            path: display_path(dir, home),
-            activity: false,
+    fn show(&mut self, dir: Option<&Path>, home: Option<&Path>) {
+        if self.dir.as_deref() == dir {
+            return;
         }
+        self.dir = dir.map(Path::to_path_buf);
+        self.folder = dir.map(folder_name).unwrap_or_default();
+        self.path = dir.map(|d| display_path(d, home)).unwrap_or_default();
+    }
+
+    fn title(&self) -> &str {
+        &self.folder
     }
 }
 
@@ -108,16 +115,18 @@ pub struct Tabs {
     strip: Strip,
     background: HashMap<TabId, Panes>,
     meta: HashMap<TabId, Meta>,
+    home: Option<PathBuf>,
 }
 
 impl Tabs {
-    pub fn new(dir: &Path, home: Option<&Path>) -> Self {
+    pub fn new(home: Option<PathBuf>) -> Self {
         let strip = Strip::new();
-        let meta = HashMap::from([(strip.active(), Meta::of(dir, home))]);
+        let meta = HashMap::from([(strip.active(), Meta::default())]);
         Self {
             strip,
             background: HashMap::new(),
             meta,
+            home,
         }
     }
 
@@ -137,37 +146,47 @@ impl Tabs {
         self.strip.tabs().get(index).copied()
     }
 
-    pub fn title(&self, id: TabId) -> &str {
-        self.meta.get(&id).map_or("", |m| m.title.as_str())
+    fn refresh(&mut self, active: &Panes) {
+        let shown = self.strip.active();
+        for (id, meta) in &mut self.meta {
+            let panes = if *id == shown {
+                Some(active)
+            } else {
+                self.background.get(id)
+            };
+            if let Some(panes) = panes {
+                meta.show(panes.dir(), self.home.as_deref());
+            }
+        }
     }
 
-    pub fn items(&self) -> Vec<Item<'_>> {
-        let active = self.strip.active();
+    pub fn title(&mut self, active: &Panes, id: TabId) -> &str {
+        self.refresh(active);
+        self.meta.get(&id).map_or("", Meta::title)
+    }
+
+    pub fn items(&mut self, active: &Panes) -> Vec<Item<'_>> {
+        self.refresh(active);
+        let shown = self.strip.active();
         self.strip
             .tabs()
             .iter()
             .filter_map(|id| {
                 let meta = self.meta.get(id)?;
                 Some(Item {
-                    title: &meta.title,
+                    title: meta.title(),
                     path: &meta.path,
-                    active: *id == active,
+                    active: *id == shown,
                     activity: meta.activity,
                 })
             })
             .collect()
     }
 
-    pub fn add(
-        &mut self,
-        active: &mut Panes,
-        fresh: Panes,
-        dir: &Path,
-        home: Option<&Path>,
-    ) -> TabId {
+    pub fn add(&mut self, active: &mut Panes, fresh: Panes) -> TabId {
         let was = self.strip.active();
         let id = self.strip.add();
-        self.meta.insert(id, Meta::of(dir, home));
+        self.meta.insert(id, Meta::default());
         self.background
             .insert(was, std::mem::replace(active, fresh));
         id
@@ -313,6 +332,7 @@ impl Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panes::fake::{Wire, report, wired};
     use crate::panes::{Pane, TAIL_GRACE};
     use portable_pty::CommandBuilder;
     use std::time::Duration;
@@ -333,6 +353,7 @@ mod tests {
             ending: None,
             number: 1,
             title: tag.to_string(),
+            cwd: Some(dir(tag)),
         }
     }
 
@@ -340,6 +361,30 @@ mod tests {
         let mut p = Panes::new(19, 10);
         p.panes.insert(0, bare(tag));
         p
+    }
+
+    fn at(dir: &Path) -> Panes {
+        let mut p = Panes::new(19, 10);
+        let mut pane = bare("at");
+        pane.cwd = Some(dir.to_path_buf());
+        p.panes.insert(0, pane);
+        p
+    }
+
+    fn on_a_wire(start: &Path) -> (Panes, Wire) {
+        let (mut pane, wire) = wired(1);
+        pane.cwd = Some(start.to_path_buf());
+        let mut p = Panes::new(19, 10);
+        p.panes.insert(0, pane);
+        (p, wire)
+    }
+
+    fn row(tabs: &mut Tabs, active: &Panes, index: usize) -> (String, String) {
+        let items = tabs.items(active);
+        (
+            items[index].title.to_string(),
+            items[index].path.to_string(),
+        )
     }
 
     fn tag(p: &Panes) -> &str {
@@ -359,11 +404,11 @@ mod tests {
     }
 
     fn strip_of(tags: &[&str]) -> (Tabs, Panes, Vec<TabId>) {
-        let mut tabs = Tabs::new(&dir(tags[0]), None);
+        let mut tabs = Tabs::new(None);
         let mut active = tagged(tags[0]);
         let mut ids = vec![tabs.active()];
         for t in &tags[1..] {
-            ids.push(tabs.add(&mut active, tagged(t), &dir(t), None));
+            ids.push(tabs.add(&mut active, tagged(t)));
         }
         (tabs, active, ids)
     }
@@ -373,20 +418,26 @@ mod tests {
         ids
     }
 
-    fn check(tabs: &Tabs, active: &Panes) {
-        assert_eq!(tag(active), tabs.title(tabs.active()), "on screen");
+    fn check(tabs: &mut Tabs, active: &Panes) {
+        let shown = tabs.active();
+        assert_eq!(tag(active), tabs.title(active, shown), "on screen");
         let hidden = sorted(tabs.background.keys().copied().collect());
         let expected = sorted(
             tabs.strip
                 .tabs()
                 .iter()
                 .copied()
-                .filter(|id| *id != tabs.active())
+                .filter(|id| *id != shown)
                 .collect(),
         );
         assert_eq!(hidden, expected, "the hidden tabs");
-        for (id, panes) in &tabs.background {
-            assert_eq!(tag(panes), tabs.title(*id), "hidden tab {id}");
+        let tags: Vec<(TabId, String)> = tabs
+            .background
+            .iter()
+            .map(|(id, panes)| (*id, tag(panes).to_string()))
+            .collect();
+        for (id, tag) in tags {
+            assert_eq!(tag, tabs.title(active, id), "hidden tab {id}");
         }
         assert_eq!(
             sorted(tabs.meta.keys().copied().collect()),
@@ -395,24 +446,27 @@ mod tests {
         );
     }
 
-    fn titles(tabs: &Tabs) -> Vec<String> {
-        tabs.items().iter().map(|i| i.title.to_string()).collect()
+    fn titles(tabs: &mut Tabs, active: &Panes) -> Vec<String> {
+        tabs.items(active)
+            .iter()
+            .map(|i| i.title.to_string())
+            .collect()
     }
 
     #[test]
     fn a_new_tab_takes_the_screen_and_the_old_one_waits_behind_it() {
-        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut tabs = Tabs::new(None);
         let mut active = tagged("a");
         let first = tabs.active();
-        check(&tabs, &active);
+        check(&mut tabs, &active);
 
-        let second = tabs.add(&mut active, tagged("b"), &dir("b"), None);
+        let second = tabs.add(&mut active, tagged("b"));
         assert_ne!(first, second);
         assert_eq!(tabs.active(), second);
         assert_eq!(tabs.len(), 2);
         assert_eq!(tag(&active), "b");
-        check(&tabs, &active);
-        assert_eq!(titles(&tabs), ["a", "b"]);
+        check(&mut tabs, &active);
+        assert_eq!(titles(&mut tabs, &active), ["a", "b"]);
     }
 
     #[test]
@@ -422,11 +476,11 @@ mod tests {
 
         assert!(tabs.activate(&mut active, ids[0]));
         assert_eq!(tag(&active), "a");
-        check(&tabs, &active);
+        check(&mut tabs, &active);
 
         assert!(tabs.select_next(&mut active));
         assert_eq!(tag(&active), "b");
-        check(&tabs, &active);
+        check(&mut tabs, &active);
 
         assert!(tabs.select_previous(&mut active));
         assert_eq!(tag(&active), "a");
@@ -434,12 +488,12 @@ mod tests {
         assert_eq!(tag(&active), "c");
         assert!(tabs.select_next(&mut active), "next wraps");
         assert_eq!(tag(&active), "a");
-        check(&tabs, &active);
+        check(&mut tabs, &active);
 
         assert!(tabs.go_to(&mut active, 2));
         assert_eq!(tag(&active), "c");
         assert_eq!(tabs.active_index(), 2);
-        check(&tabs, &active);
+        check(&mut tabs, &active);
     }
 
     #[test]
@@ -450,13 +504,13 @@ mod tests {
         assert!(!tabs.go_to(&mut active, 2), "no such position");
         assert_eq!(tabs.active(), ids[1]);
         assert_eq!(tag(&active), "b");
-        check(&tabs, &active);
+        check(&mut tabs, &active);
 
         let (mut one, mut only, _) = strip_of(&["a"]);
         assert!(!one.select_next(&mut only));
         assert!(!one.select_previous(&mut only));
         assert_eq!(tag(&only), "a");
-        check(&one, &only);
+        check(&mut one, &only);
     }
 
     #[test]
@@ -472,18 +526,18 @@ mod tests {
     fn moving_a_tab_reorders_the_list_and_keeps_its_panes_on_screen() {
         let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
         assert!(tabs.move_up());
-        assert_eq!(titles(&tabs), ["a", "c", "b"]);
+        assert_eq!(titles(&mut tabs, &active), ["a", "c", "b"]);
         assert!(tabs.move_up());
-        assert_eq!(titles(&tabs), ["c", "a", "b"]);
+        assert_eq!(titles(&mut tabs, &active), ["c", "a", "b"]);
         assert!(!tabs.move_up(), "already first");
         assert!(tabs.move_down());
-        assert_eq!(titles(&tabs), ["a", "c", "b"]);
+        assert_eq!(titles(&mut tabs, &active), ["a", "c", "b"]);
         assert_eq!(tabs.active(), ids[2]);
         assert_eq!(tabs.active_index(), 1);
         assert_eq!(tabs.id_at(0), Some(ids[0]));
         assert_eq!(tabs.id_at(2), Some(ids[1]));
         assert_eq!(tabs.id_at(3), None);
-        check(&tabs, &active);
+        check(&mut tabs, &active);
         assert!(tabs.activate(&mut active, ids[1]));
         assert_eq!(tag(&active), "b");
     }
@@ -495,8 +549,8 @@ mod tests {
         assert_eq!(tabs.len(), 2);
         assert_eq!(tabs.active(), ids[2]);
         assert_eq!(tag(&active), "c");
-        assert_eq!(titles(&tabs), ["b", "c"]);
-        check(&tabs, &active);
+        assert_eq!(titles(&mut tabs, &active), ["b", "c"]);
+        check(&mut tabs, &active);
         assert!(!tabs.close(&mut active, ids[0]), "it is already gone");
     }
 
@@ -507,11 +561,11 @@ mod tests {
         assert!(tabs.close(&mut active, ids[1]));
         assert_eq!(tabs.active(), ids[2], "the tab after it");
         assert_eq!(tag(&active), "c");
-        check(&tabs, &active);
+        check(&mut tabs, &active);
 
         assert!(tabs.close(&mut active, ids[2]));
         assert_eq!(tag(&active), "a", "the tab before, when none follows");
-        check(&tabs, &active);
+        check(&mut tabs, &active);
     }
 
     #[test]
@@ -520,7 +574,7 @@ mod tests {
         assert!(!tabs.close(&mut active, ids[0]));
         assert_eq!(tabs.len(), 1);
         assert_eq!(tag(&active), "a");
-        check(&tabs, &active);
+        check(&mut tabs, &active);
     }
 
     fn pump_until(
@@ -547,15 +601,15 @@ mod tests {
 
     #[test]
     fn a_hidden_tab_keeps_reading_and_is_flagged_once() {
-        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut tabs = Tabs::new(None);
         let first = tabs.active();
         let mut active = shell(&[
             "/D",
             "/C",
             "echo early-4410 & ping -n 2 127.0.0.1 > nul & echo late-4410",
         ]);
-        let second = tabs.add(&mut active, tagged("b"), &dir("b"), None);
-        assert!(!tabs.items()[0].activity);
+        let second = tabs.add(&mut active, tagged("b"));
+        assert!(!tabs.items(&active)[0].activity);
 
         let (_, early) = pump_until(&mut tabs, &mut active, "the first output", |t, _| {
             hidden_screen(t, first).contains("early-4410")
@@ -567,41 +621,47 @@ mod tests {
         assert_eq!(late, 0, "one flag per look, not one per chunk");
         assert_eq!(visible, 0, "the tab on screen read nothing");
 
-        let items = tabs.items();
+        let items = tabs.items(&active);
         assert!(items[0].activity, "the hidden tab shows no activity");
         assert!(!items[1].activity);
         assert!(!items[0].active && items[1].active);
         drop(items);
 
         assert!(tabs.activate(&mut active, first));
-        assert!(!tabs.items()[0].activity, "looking at it clears the flag");
+        assert!(
+            !tabs.items(&active)[0].activity,
+            "looking at it clears the flag"
+        );
         assert!(
             active.panes[&0].term.screen_text().contains("late-4410"),
             "the grid it comes back with is stale"
         );
         assert!(tabs.activate(&mut active, second));
-        assert!(!tabs.items()[0].activity, "nothing new arrived since");
+        assert!(
+            !tabs.items(&active)[0].activity,
+            "nothing new arrived since"
+        );
     }
 
     #[test]
     fn output_on_screen_is_reported_as_visible_and_flags_no_tab() {
-        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut tabs = Tabs::new(None);
         let mut active = tagged("a");
-        tabs.add(&mut active, shell(&["/D", "/K"]), &dir("b"), None);
+        tabs.add(&mut active, shell(&["/D", "/K"]));
 
         let (visible, flagged) = pump_until(&mut tabs, &mut active, "the prompt", |_, a| {
             a.panes[&0].term.screen_text().contains('>')
         });
         assert!(visible > 0, "the screen changed and nobody was told");
         assert_eq!(flagged, 0);
-        assert!(tabs.items().iter().all(|i| !i.activity));
+        assert!(tabs.items(&active).iter().all(|i| !i.activity));
     }
 
     #[test]
     fn a_hidden_shell_that_exits_starts_its_grace_period() {
-        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut tabs = Tabs::new(None);
         let mut active = shell(&["/D", "/C", "exit"]);
-        tabs.add(&mut active, tagged("b"), &dir("b"), None);
+        tabs.add(&mut active, tagged("b"));
 
         let now = Instant::now();
         while tabs.ending_deadline(&active).is_none() {
@@ -617,16 +677,16 @@ mod tests {
         let (mut tabs, mut active, ids) = strip_of(&["a", "b"]);
         tabs.meta.get_mut(&ids[0]).unwrap().activity = true;
         assert!(tabs.close(&mut active, ids[1]));
-        assert!(!tabs.items()[0].activity);
+        assert!(!tabs.items(&active)[0].activity);
     }
 
     #[test]
     fn a_hidden_tab_whose_last_shell_exited_is_closed() {
         let now = Instant::now();
-        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut tabs = Tabs::new(None);
         let mut active = tagged("a");
         active.panes.get_mut(&0).unwrap().ending = Some(now);
-        tabs.add(&mut active, tagged("b"), &dir("b"), None);
+        tabs.add(&mut active, tagged("b"));
 
         let early = tabs.reap(&mut active, now - Duration::from_millis(1), AREA);
         assert!(
@@ -638,28 +698,28 @@ mod tests {
         let reaped = tabs.reap(&mut active, now, AREA);
         assert!(reaped.any);
         assert!(!reaped.switched, "the tab on screen did not change");
-        assert_eq!(titles(&tabs), ["b"]);
+        assert_eq!(titles(&mut tabs, &active), ["b"]);
         assert_eq!(tag(&active), "b");
-        check(&tabs, &active);
+        check(&mut tabs, &active);
     }
 
     #[test]
     fn a_hidden_tab_that_lost_one_pane_of_two_stays_open() {
         let now = Instant::now();
-        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut tabs = Tabs::new(None);
         let first = tabs.active();
         let mut active = tagged("a");
         active.tree.split(0, layout::Orientation::Horizontal);
         let mut second = bare("a-right");
         second.ending = Some(now);
         active.panes.insert(1, second);
-        tabs.add(&mut active, tagged("b"), &dir("b"), None);
+        tabs.add(&mut active, tagged("b"));
 
         let reaped = tabs.reap(&mut active, now, AREA);
         assert!(reaped.any && !reaped.switched);
         assert_eq!(tabs.len(), 2);
         assert_eq!(tabs.background[&first].len(), 1);
-        check(&tabs, &active);
+        check(&mut tabs, &active);
     }
 
     #[test]
@@ -673,7 +733,7 @@ mod tests {
         assert_eq!(tabs.active(), ids[0]);
         assert_eq!(tag(&active), "a");
         assert_eq!(tabs.len(), 1);
-        check(&tabs, &active);
+        check(&mut tabs, &active);
     }
 
     #[test]
@@ -702,7 +762,7 @@ mod tests {
         assert!(reaped.any && !reaped.switched);
         assert_eq!(tabs.active(), ids[1]);
         assert_eq!(active.len(), 1);
-        check(&tabs, &active);
+        check(&mut tabs, &active);
 
         let nothing = tabs.reap(&mut active, now, AREA);
         assert!(!nothing.any && !nothing.switched);
@@ -737,11 +797,11 @@ mod tests {
 
     #[test]
     fn the_shells_of_a_tab_are_its_own() {
-        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut tabs = Tabs::new(None);
         let first = tabs.active();
         let mut active = shell(&["/D", "/K"]);
         let hidden_pid = active.shell_pids();
-        let second = tabs.add(&mut active, shell(&["/D", "/K"]), &dir("b"), None);
+        let second = tabs.add(&mut active, shell(&["/D", "/K"]));
         let shown_pid = active.shell_pids();
 
         assert_eq!(hidden_pid.len(), 1);
@@ -755,15 +815,17 @@ mod tests {
     #[test]
     fn a_tab_is_named_after_its_folder_and_shows_the_path_from_home() {
         let home = Path::new(r"C:\Users\ana");
-        let tabs = Tabs::new(Path::new(r"C:\Users\ana\code\foothy"), Some(home));
-        let items = tabs.items();
+        let mut tabs = Tabs::new(Some(home.to_path_buf()));
+        let active = at(Path::new(r"C:\Users\ana\code\foothy"));
+        let items = tabs.items(&active);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "foothy");
         assert_eq!(items[0].path, r"~\code\foothy");
         assert!(items[0].active);
         assert!(!items[0].activity);
-        assert_eq!(tabs.title(tabs.active()), "foothy");
-        assert_eq!(tabs.title(99), "");
+        let shown = tabs.active();
+        assert_eq!(tabs.title(&active, shown), "foothy");
+        assert_eq!(tabs.title(&active, 99), "");
 
         assert_eq!(folder_name(home), "ana");
         assert_eq!(folder_name(Path::new(r"C:\")), r"C:\");
@@ -778,6 +840,89 @@ mod tests {
             display_path(Path::new(r"C:\Users\ana\x"), None),
             r"C:\Users\ana\x"
         );
+    }
+
+    #[test]
+    fn a_tab_follows_the_directory_its_shell_reports() {
+        let home = Path::new(r"C:\Users\ana");
+        let mut tabs = Tabs::new(Some(home.to_path_buf()));
+        let (mut active, wire) = on_a_wire(home);
+        assert_eq!(row(&mut tabs, &active, 0), ("ana".into(), "~".into()));
+
+        wire.say(&report(&home.join("code").join("foothy")));
+        let pumped = tabs.pump(&mut active, Instant::now());
+        assert!(
+            pumped.visible,
+            "the tab on screen moved and asked for no repaint"
+        );
+        assert_eq!(
+            row(&mut tabs, &active, 0),
+            ("foothy".into(), r"~\code\foothy".into())
+        );
+
+        wire.say(b"output that names no directory");
+        tabs.pump(&mut active, Instant::now());
+        assert_eq!(row(&mut tabs, &active, 0).0, "foothy");
+
+        wire.say(&report(Path::new(r"D:\")));
+        tabs.pump(&mut active, Instant::now());
+        assert_eq!(row(&mut tabs, &active, 0), (r"D:\".into(), r"D:\".into()));
+        let shown = tabs.active();
+        assert_eq!(tabs.title(&active, shown), r"D:\");
+    }
+
+    #[test]
+    fn a_hidden_tab_that_moves_asks_for_no_repaint_and_is_right_when_shown() {
+        let home = Path::new(r"C:\Users\ana");
+        let mut tabs = Tabs::new(Some(home.to_path_buf()));
+        let first = tabs.active();
+        let (mut active, wire) = on_a_wire(home);
+        tabs.add(&mut active, at(Path::new(r"D:\front")));
+
+        wire.say(&report(&home.join("one")));
+        let pumped = tabs.pump(&mut active, Instant::now());
+        assert!(!pumped.visible);
+        assert!(pumped.flagged, "its first bytes show the dot");
+
+        wire.say(&report(&home.join("two")));
+        let pumped = tabs.pump(&mut active, Instant::now());
+        assert!(
+            !pumped.visible && !pumped.flagged,
+            "a directory change behind the screen repaints nothing"
+        );
+        assert_eq!(row(&mut tabs, &active, 0), ("two".into(), r"~\two".into()));
+        assert_eq!(row(&mut tabs, &active, 1).0, "front");
+        assert_eq!(tabs.title(&active, first), "two");
+
+        assert!(tabs.activate(&mut active, first));
+        assert_eq!(row(&mut tabs, &active, 0), ("two".into(), r"~\two".into()));
+        assert_eq!(
+            row(&mut tabs, &active, 1),
+            ("front".into(), r"D:\front".into())
+        );
+    }
+
+    #[test]
+    fn the_title_follows_the_focus_between_splits() {
+        let mut tabs = Tabs::new(None);
+        let mut active = at(Path::new(r"C:\work\left"));
+        active.tree.split(0, layout::Orientation::Horizontal);
+        let mut right = bare("right");
+        right.cwd = Some(PathBuf::from(r"C:\work\right"));
+        active.panes.insert(1, right);
+
+        active.focus = 0;
+        assert_eq!(
+            row(&mut tabs, &active, 0),
+            ("left".into(), r"C:\work\left".into())
+        );
+        active.focus = 1;
+        assert_eq!(
+            row(&mut tabs, &active, 0),
+            ("right".into(), r"C:\work\right".into())
+        );
+        active.focus = 0;
+        assert_eq!(row(&mut tabs, &active, 0).0, "left", "and back");
     }
 
     #[test]
@@ -804,10 +949,10 @@ mod tests {
     #[test]
     fn a_tab_added_later_gets_its_own_name_and_path() {
         let home = Path::new(r"C:\Users\ana");
-        let mut tabs = Tabs::new(home, Some(home));
-        let mut active = tagged("ana");
-        tabs.add(&mut active, tagged("x"), &home.join("x"), Some(home));
-        let items = tabs.items();
+        let mut tabs = Tabs::new(Some(home.to_path_buf()));
+        let mut active = at(home);
+        tabs.add(&mut active, at(&home.join("x")));
+        let items = tabs.items(&active);
         assert_eq!((items[0].title, items[0].path), ("ana", "~"));
         assert_eq!((items[1].title, items[1].path), ("x", r"~\x"));
     }
