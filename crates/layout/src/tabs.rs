@@ -1,0 +1,770 @@
+use crate::Rect;
+
+pub type TabId = u64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strip {
+    order: Vec<TabId>,
+    active: TabId,
+    next_id: TabId,
+}
+
+impl Strip {
+    pub fn new() -> Self {
+        Self {
+            order: vec![0],
+            active: 0,
+            next_id: 1,
+        }
+    }
+
+    pub fn tabs(&self) -> &[TabId] {
+        &self.order
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn active(&self) -> TabId {
+        self.active
+    }
+
+    pub fn index_of(&self, id: TabId) -> Option<usize> {
+        self.order.iter().position(|t| *t == id)
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.index_of(self.active).unwrap_or(0)
+    }
+
+    pub fn add(&mut self) -> TabId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.order.push(id);
+        self.active = id;
+        id
+    }
+
+    /// Returns false for the last tab: a strip always has one.
+    pub fn close(&mut self, id: TabId) -> bool {
+        if self.order.len() <= 1 {
+            return false;
+        }
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        self.order.remove(index);
+        if self.active == id {
+            self.active = self.order[index.min(self.order.len() - 1)];
+        }
+        true
+    }
+
+    pub fn activate(&mut self, id: TabId) -> bool {
+        if id == self.active || self.index_of(id).is_none() {
+            return false;
+        }
+        self.active = id;
+        true
+    }
+
+    pub fn select_next(&mut self) -> bool {
+        self.go_to((self.active_index() + 1) % self.order.len())
+    }
+
+    pub fn select_previous(&mut self) -> bool {
+        let len = self.order.len();
+        self.go_to((self.active_index() + len - 1) % len)
+    }
+
+    pub fn go_to(&mut self, index: usize) -> bool {
+        match self.order.get(index) {
+            Some(&id) => self.activate(id),
+            None => false,
+        }
+    }
+
+    pub fn move_up(&mut self) -> bool {
+        let index = self.active_index();
+        if index == 0 {
+            return false;
+        }
+        self.order.swap(index, index - 1);
+        true
+    }
+
+    pub fn move_down(&mut self) -> bool {
+        let index = self.active_index();
+        if index + 1 >= self.order.len() {
+            return false;
+        }
+        self.order.swap(index, index + 1);
+        true
+    }
+}
+
+impl Default for Strip {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub const MIN_WIDTH: f32 = 160.0;
+pub const MAX_WIDTH: f32 = 380.0;
+pub const DEFAULT_WIDTH: f32 = 216.0;
+pub const RAIL_WIDTH: f32 = 52.0;
+pub const RAIL_SQUARE: f32 = 38.0;
+pub const PAD_X: f32 = 6.0;
+pub const PAD_Y: f32 = 8.0;
+pub const ROW_GAP: f32 = 2.0;
+pub const BORDER: f32 = 1.0;
+pub const INSET: f32 = 4.0;
+
+pub fn clamp_width(width: f32) -> f32 {
+    if width.is_nan() {
+        return DEFAULT_WIDTH;
+    }
+    width.clamp(MIN_WIDTH, MAX_WIDTH).round()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sidebar {
+    pub width: f32,
+    pub collapsed: bool,
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WIDTH,
+            collapsed: false,
+        }
+    }
+}
+
+impl Sidebar {
+    pub fn shown_width(&self) -> f32 {
+        if self.collapsed {
+            RAIL_WIDTH
+        } else {
+            clamp_width(self.width)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Metrics {
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub edge_hit: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Content,
+    Edge,
+    Row(usize),
+    Close(usize),
+    NewTab,
+    Toggle,
+    Blank,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Geometry {
+    pub sidebar: Rect,
+    pub content: Rect,
+    pub collapsed: bool,
+    /// `rows[0]` is tab `first`, not tab 0: with more tabs than fit, only the
+    /// window around the active one is laid out.
+    pub first: usize,
+    pub rows: Vec<Rect>,
+    pub closable: bool,
+    pub new_tab: Rect,
+    pub toggle: Rect,
+    pub edge: Option<Rect>,
+    close_w: f32,
+    close_h: f32,
+}
+
+fn inside(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+pub fn content(window: Rect, sidebar: Sidebar) -> Rect {
+    let taken = sidebar.shown_width().min(window.w.max(0.0));
+    Rect::new(
+        window.x + taken,
+        window.y,
+        (window.w - taken).max(0.0),
+        window.h,
+    )
+}
+
+pub fn geometry(
+    window: Rect,
+    sidebar: Sidebar,
+    tabs: usize,
+    active: usize,
+    metrics: Metrics,
+) -> Geometry {
+    let content = content(window, sidebar);
+    let side = Rect::new(window.x, window.y, content.x - window.x, window.h);
+
+    let (x, w, row_h, button_h) = if sidebar.collapsed {
+        (
+            side.x + ((RAIL_WIDTH - RAIL_SQUARE) / 2.0).floor(),
+            RAIL_SQUARE,
+            RAIL_SQUARE,
+            RAIL_SQUARE,
+        )
+    } else {
+        (
+            side.x + PAD_X,
+            (side.w - 2.0 * PAD_X - BORDER).max(0.0),
+            2.0 * metrics.cell_h + 2.0 * INSET,
+            metrics.cell_h + 2.0 * INSET,
+        )
+    };
+
+    let toggle = Rect::new(x, side.bottom() - PAD_Y - button_h, w, button_h);
+    let new_tab = Rect::new(x, toggle.y - ROW_GAP - button_h, w, button_h);
+
+    let top = side.y + PAD_Y;
+    let room = new_tab.y - top;
+    let fit = if room > 0.0 {
+        (room / (row_h + ROW_GAP)).floor() as usize
+    } else {
+        0
+    };
+    let shown = fit.min(tabs);
+    let first = if shown == 0 || active < shown {
+        0
+    } else {
+        (active + 1 - shown).min(tabs - shown)
+    };
+    let rows = (0..shown)
+        .map(|i| Rect::new(x, top + i as f32 * (row_h + ROW_GAP), w, row_h))
+        .collect();
+
+    Geometry {
+        sidebar: side,
+        content,
+        collapsed: sidebar.collapsed,
+        first,
+        rows,
+        closable: !sidebar.collapsed && tabs > 1,
+        new_tab,
+        toggle,
+        edge: (!sidebar.collapsed).then(|| {
+            Rect::new(
+                side.right() - metrics.edge_hit / 2.0,
+                side.y,
+                metrics.edge_hit,
+                side.h,
+            )
+        }),
+        close_w: metrics.cell_w + PAD_X,
+        close_h: metrics.cell_h,
+    }
+}
+
+impl Geometry {
+    pub fn row(&self, tab: usize) -> Option<Rect> {
+        self.rows.get(tab.checked_sub(self.first)?).copied()
+    }
+
+    pub fn close(&self, row: Rect) -> Rect {
+        let w = self.close_w.min(row.w);
+        Rect::new(row.right() - w, row.y + INSET, w, self.close_h)
+    }
+
+    /// The edge is tested first: half of its hit area lies outside the sidebar.
+    pub fn hit(&self, x: f32, y: f32) -> Hit {
+        if self.edge.is_some_and(|e| inside(e, x, y)) {
+            return Hit::Edge;
+        }
+        if !inside(self.sidebar, x, y) {
+            return Hit::Content;
+        }
+        if inside(self.toggle, x, y) {
+            return Hit::Toggle;
+        }
+        if inside(self.new_tab, x, y) {
+            return Hit::NewTab;
+        }
+        for (i, row) in self.rows.iter().enumerate() {
+            if inside(*row, x, y) {
+                let tab = self.first + i;
+                return if self.closable && inside(self.close(*row), x, y) {
+                    Hit::Close(tab)
+                } else {
+                    Hit::Row(tab)
+                };
+            }
+        }
+        Hit::Blank
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1200.0,
+        h: 700.0,
+    };
+
+    const METRICS: Metrics = Metrics {
+        cell_w: 10.0,
+        cell_h: 19.0,
+        edge_hit: 8.0,
+    };
+
+    const ROW_H: f32 = 2.0 * 19.0 + 2.0 * INSET;
+
+    fn expanded(width: f32) -> Sidebar {
+        Sidebar {
+            width,
+            collapsed: false,
+        }
+    }
+
+    fn rail() -> Sidebar {
+        Sidebar {
+            width: DEFAULT_WIDTH,
+            collapsed: true,
+        }
+    }
+
+    fn centre(r: Rect) -> (f32, f32) {
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    fn strip_of(n: usize) -> Strip {
+        let mut s = Strip::new();
+        for _ in 1..n {
+            s.add();
+        }
+        s
+    }
+
+    #[test]
+    fn a_new_strip_has_one_active_tab() {
+        let s = Strip::new();
+        assert_eq!(s.tabs(), [0]);
+        assert_eq!(s.active(), 0);
+        assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn adding_appends_and_activates() {
+        let mut s = Strip::new();
+        let a = s.add();
+        let b = s.add();
+        assert_eq!(s.tabs(), [0, a, b]);
+        assert_eq!(s.active(), b);
+        assert_eq!(s.active_index(), 2);
+    }
+
+    #[test]
+    fn an_id_is_never_handed_out_twice() {
+        let mut s = Strip::new();
+        let a = s.add();
+        let b = s.add();
+        assert!(s.close(b));
+        assert!(s.close(a));
+        let c = s.add();
+        assert!(![0, a, b].contains(&c), "{c} was already used");
+        assert_eq!(s.tabs(), [0, c]);
+    }
+
+    #[test]
+    fn closing_the_active_tab_activates_the_one_after_it() {
+        let mut s = strip_of(4);
+        assert!(s.activate(1));
+        assert!(s.close(1));
+        assert_eq!(s.tabs(), [0, 2, 3]);
+        assert_eq!(s.active(), 2);
+    }
+
+    #[test]
+    fn closing_the_active_tab_at_the_end_activates_the_one_before_it() {
+        let mut s = strip_of(3);
+        assert_eq!(s.active(), 2);
+        assert!(s.close(2));
+        assert_eq!(s.tabs(), [0, 1]);
+        assert_eq!(s.active(), 1);
+    }
+
+    #[test]
+    fn closing_an_inactive_tab_leaves_the_active_one_alone() {
+        let mut s = strip_of(4);
+        assert_eq!(s.active(), 3);
+        assert!(s.close(0));
+        assert_eq!(s.active(), 3);
+        assert!(s.close(2));
+        assert_eq!(s.active(), 3);
+        assert_eq!(s.tabs(), [1, 3]);
+    }
+
+    #[test]
+    fn the_last_tab_and_an_unknown_tab_cannot_be_closed() {
+        let mut s = Strip::new();
+        assert!(!s.close(0));
+        assert_eq!(s.tabs(), [0]);
+        assert_eq!(s.active(), 0);
+
+        let mut s = strip_of(2);
+        assert!(!s.close(99));
+        assert_eq!(s.tabs(), [0, 1]);
+    }
+
+    #[test]
+    fn next_and_previous_wrap_around() {
+        let mut s = strip_of(3);
+        assert_eq!(s.active(), 2);
+        assert!(s.select_next());
+        assert_eq!(s.active(), 0, "next from the last wraps to the first");
+        assert!(s.select_next());
+        assert_eq!(s.active(), 1);
+        assert!(s.select_previous());
+        assert_eq!(s.active(), 0);
+        assert!(s.select_previous());
+        assert_eq!(s.active(), 2, "previous from the first wraps to the last");
+    }
+
+    #[test]
+    fn next_and_previous_follow_the_order_after_a_move() {
+        let mut s = strip_of(3);
+        assert!(s.activate(0));
+        assert!(s.move_down());
+        assert_eq!(s.tabs(), [1, 0, 2]);
+        assert!(s.select_next());
+        assert_eq!(s.active(), 2);
+        assert!(s.select_previous());
+        assert!(s.select_previous());
+        assert_eq!(s.active(), 1);
+    }
+
+    #[test]
+    fn with_one_tab_there_is_nowhere_to_go() {
+        let mut s = Strip::new();
+        assert!(!s.select_next());
+        assert!(!s.select_previous());
+        assert!(!s.move_up());
+        assert!(!s.move_down());
+        assert_eq!(s.active(), 0);
+    }
+
+    #[test]
+    fn go_to_takes_a_position_not_an_id() {
+        let mut s = strip_of(4);
+        assert!(s.close(1));
+        assert_eq!(s.tabs(), [0, 2, 3]);
+        assert!(s.go_to(1));
+        assert_eq!(s.active(), 2);
+        assert!(!s.go_to(1), "already there");
+        assert!(!s.go_to(3), "past the end");
+        assert_eq!(s.active(), 2);
+        assert!(s.go_to(0));
+        assert_eq!(s.active(), 0);
+    }
+
+    #[test]
+    fn activating_an_unknown_or_the_current_tab_changes_nothing() {
+        let mut s = strip_of(2);
+        assert!(!s.activate(1));
+        assert!(!s.activate(7));
+        assert_eq!(s.active(), 1);
+        assert!(s.activate(0));
+        assert_eq!(s.active(), 0);
+    }
+
+    #[test]
+    fn moving_reorders_and_keeps_the_same_tab_active() {
+        let mut s = strip_of(3);
+        assert!(s.activate(1));
+        assert!(s.move_up());
+        assert_eq!(s.tabs(), [1, 0, 2]);
+        assert_eq!(s.active(), 1);
+        assert!(s.move_down());
+        assert!(s.move_down());
+        assert_eq!(s.tabs(), [0, 2, 1]);
+        assert_eq!(s.active(), 1);
+    }
+
+    #[test]
+    fn moving_stops_at_both_ends() {
+        let mut s = strip_of(3);
+        assert!(!s.move_down(), "the last tab cannot move further down");
+        assert_eq!(s.tabs(), [0, 1, 2]);
+        assert!(s.activate(0));
+        assert!(!s.move_up(), "the first tab cannot move further up");
+        assert_eq!(s.tabs(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn the_width_is_clamped_to_its_limits() {
+        assert_eq!(clamp_width(10.0), MIN_WIDTH);
+        assert_eq!(clamp_width(159.9), MIN_WIDTH);
+        assert_eq!(clamp_width(160.0), 160.0);
+        assert_eq!(clamp_width(300.4), 300.0);
+        assert_eq!(clamp_width(380.0), 380.0);
+        assert_eq!(clamp_width(9999.0), MAX_WIDTH);
+        assert_eq!(clamp_width(f32::NAN), DEFAULT_WIDTH);
+        assert_eq!(MIN_WIDTH, 160.0);
+        assert_eq!(MAX_WIDTH, 380.0);
+    }
+
+    #[test]
+    fn the_expanded_sidebar_and_the_content_tile_the_window() {
+        let g = geometry(WINDOW, Sidebar::default(), 1, 0, METRICS);
+        assert_eq!(g.sidebar, Rect::new(0.0, 0.0, 216.0, 700.0));
+        assert_eq!(g.content, Rect::new(216.0, 0.0, 984.0, 700.0));
+        assert_eq!(content(WINDOW, Sidebar::default()), g.content);
+        assert!(!g.collapsed);
+    }
+
+    #[test]
+    fn the_geometry_clamps_a_width_outside_the_limits() {
+        let narrow = geometry(WINDOW, expanded(20.0), 1, 0, METRICS);
+        assert_eq!(narrow.sidebar.w, 160.0);
+        assert_eq!(narrow.content.x, 160.0);
+        assert_eq!(narrow.content.w, 1040.0);
+
+        let wide = geometry(WINDOW, expanded(900.0), 1, 0, METRICS);
+        assert_eq!(wide.sidebar.w, 380.0);
+        assert_eq!(wide.content.x, 380.0);
+        assert_eq!(wide.content.w, 820.0);
+    }
+
+    #[test]
+    fn the_collapsed_rail_is_52_wide_whatever_the_stored_width() {
+        let g = geometry(WINDOW, rail(), 3, 0, METRICS);
+        assert_eq!(g.sidebar, Rect::new(0.0, 0.0, 52.0, 700.0));
+        assert_eq!(g.content, Rect::new(52.0, 0.0, 1148.0, 700.0));
+        assert!(g.collapsed);
+        assert_eq!(g.edge, None);
+    }
+
+    #[test]
+    fn the_window_origin_carries_into_every_rectangle() {
+        let window = Rect::new(100.0, 50.0, 1000.0, 600.0);
+        let g = geometry(window, Sidebar::default(), 2, 0, METRICS);
+        assert_eq!(g.sidebar, Rect::new(100.0, 50.0, 216.0, 600.0));
+        assert_eq!(g.content, Rect::new(316.0, 50.0, 784.0, 600.0));
+        assert_eq!(g.rows[0].x, 100.0 + PAD_X);
+        assert_eq!(g.rows[0].y, 50.0 + PAD_Y);
+        assert_eq!(g.toggle.bottom(), 650.0 - PAD_Y);
+        assert_eq!(g.edge.unwrap().y, 50.0);
+        assert_eq!(g.hit(110.0, 60.0), Hit::Row(0));
+        assert_eq!(g.hit(10.0, 60.0), Hit::Content);
+    }
+
+    #[test]
+    fn a_window_narrower_than_the_sidebar_leaves_no_negative_content() {
+        let window = Rect::new(0.0, 0.0, 100.0, 400.0);
+        let g = geometry(window, Sidebar::default(), 1, 0, METRICS);
+        assert_eq!(g.sidebar.w, 100.0);
+        assert_eq!(g.content, Rect::new(100.0, 0.0, 0.0, 400.0));
+    }
+
+    #[test]
+    fn expanded_rows_stack_from_the_top_inside_the_padding() {
+        let g = geometry(WINDOW, Sidebar::default(), 3, 0, METRICS);
+        assert_eq!(g.rows.len(), 3);
+        assert_eq!(g.first, 0);
+        for (i, row) in g.rows.iter().enumerate() {
+            assert_eq!(row.x, PAD_X, "row {i}");
+            assert_eq!(row.w, 216.0 - 2.0 * PAD_X - BORDER, "row {i}");
+            assert_eq!(row.h, ROW_H, "row {i}");
+            assert_eq!(row.y, PAD_Y + i as f32 * (ROW_H + ROW_GAP), "row {i}");
+        }
+    }
+
+    #[test]
+    fn rail_squares_are_38_and_centred_in_the_rail() {
+        let g = geometry(WINDOW, rail(), 3, 0, METRICS);
+        assert_eq!(g.rows.len(), 3);
+        for (i, row) in g.rows.iter().enumerate() {
+            assert_eq!((row.w, row.h), (38.0, 38.0), "square {i}");
+            assert_eq!(row.x, 7.0, "square {i}");
+            assert_eq!(row.y, PAD_Y + i as f32 * 40.0, "square {i}");
+        }
+        assert_eq!((g.new_tab.w, g.new_tab.h), (38.0, 38.0));
+        assert_eq!((g.toggle.w, g.toggle.h), (38.0, 38.0));
+        assert_eq!(g.new_tab.x, 7.0);
+    }
+
+    #[test]
+    fn the_buttons_sit_at_the_bottom_with_new_tab_above_the_toggle() {
+        for sidebar in [Sidebar::default(), rail()] {
+            let g = geometry(WINDOW, sidebar, 2, 0, METRICS);
+            assert_eq!(g.toggle.bottom(), 700.0 - PAD_Y, "{sidebar:?}");
+            assert_eq!(g.new_tab.bottom(), g.toggle.y - ROW_GAP, "{sidebar:?}");
+            assert!(g.new_tab.h > 0.0 && g.toggle.h > 0.0, "{sidebar:?}");
+            let last = g.rows.last().unwrap();
+            assert!(last.bottom() <= g.new_tab.y, "{sidebar:?}");
+        }
+        let g = geometry(WINDOW, Sidebar::default(), 2, 0, METRICS);
+        assert_eq!(g.new_tab.h, 19.0 + 2.0 * INSET);
+        assert_eq!(g.new_tab.x, PAD_X);
+        assert_eq!(g.new_tab.w, 216.0 - 2.0 * PAD_X - BORDER);
+    }
+
+    #[test]
+    fn more_tabs_than_fit_show_the_window_around_the_active_one() {
+        let window = Rect::new(0.0, 0.0, 800.0, 300.0);
+        let per_row = ROW_H + ROW_GAP;
+        let button = 19.0 + 2.0 * INSET;
+        let room = 300.0 - 2.0 * PAD_Y - 2.0 * button - ROW_GAP;
+        let fit = (room / per_row).floor() as usize;
+        assert!((2..10).contains(&fit), "the fixture must overflow: {fit}");
+
+        for active in 0..10 {
+            let g = geometry(window, Sidebar::default(), 10, active, METRICS);
+            assert_eq!(g.rows.len(), fit, "active {active}");
+            assert!(
+                (g.first..g.first + fit).contains(&active),
+                "active {active} is outside the rows shown from {}",
+                g.first
+            );
+            assert!(g.first + fit <= 10, "active {active} runs past the end");
+            let last = g.rows.last().unwrap();
+            assert!(last.bottom() <= g.new_tab.y, "active {active}");
+            assert_eq!(g.row(active), Some(g.rows[active - g.first]));
+        }
+
+        let top = geometry(window, Sidebar::default(), 10, 0, METRICS);
+        assert_eq!(top.first, 0);
+        assert_eq!(top.row(fit), None, "the tab past the fold has no row");
+        let end = geometry(window, Sidebar::default(), 10, 9, METRICS);
+        assert_eq!(end.first, 10 - fit);
+        assert_eq!(end.row(0), None, "the tab above the fold has no row");
+        let (x, y) = centre(end.rows[0]);
+        assert_eq!(end.hit(x - 20.0, y), Hit::Row(10 - fit));
+
+        let stray = geometry(window, Sidebar::default(), 10, 99, METRICS);
+        assert_eq!(stray.first, 10 - fit, "rows must stay on tabs that exist");
+    }
+
+    #[test]
+    fn a_window_too_short_for_any_row_has_none() {
+        let window = Rect::new(0.0, 0.0, 800.0, 60.0);
+        let g = geometry(window, Sidebar::default(), 3, 2, METRICS);
+        assert!(g.rows.is_empty());
+        assert_eq!(g.first, 0);
+        assert_eq!(g.row(2), None);
+    }
+
+    #[test]
+    fn the_close_button_is_the_right_end_of_the_title_line() {
+        let g = geometry(WINDOW, Sidebar::default(), 2, 0, METRICS);
+        let row = g.rows[1];
+        let close = g.close(row);
+        assert_eq!(close.right(), row.right());
+        assert_eq!(close.w, 10.0 + PAD_X);
+        assert_eq!(close.y, row.y + INSET);
+        assert_eq!(close.h, 19.0);
+        assert!(close.x > row.x && close.bottom() < row.bottom());
+    }
+
+    #[test]
+    fn a_click_lands_on_the_row_or_its_close_button() {
+        let g = geometry(WINDOW, Sidebar::default(), 3, 0, METRICS);
+        for (i, row) in g.rows.iter().enumerate() {
+            let (x, y) = centre(*row);
+            assert_eq!(g.hit(x, y), Hit::Row(i));
+            let (cx, cy) = centre(g.close(*row));
+            assert_eq!(g.hit(cx, cy), Hit::Close(i));
+            assert_eq!(
+                g.hit(cx, row.bottom() - 1.0),
+                Hit::Row(i),
+                "below the title line the right end is the row again"
+            );
+        }
+    }
+
+    #[test]
+    fn the_only_tab_has_no_close_button() {
+        let g = geometry(WINDOW, Sidebar::default(), 1, 0, METRICS);
+        assert!(!g.closable);
+        let (cx, cy) = centre(g.close(g.rows[0]));
+        assert_eq!(g.hit(cx, cy), Hit::Row(0));
+
+        let two = geometry(WINDOW, Sidebar::default(), 2, 0, METRICS);
+        assert!(two.closable);
+    }
+
+    #[test]
+    fn the_rail_has_squares_and_buttons_but_no_close_and_no_edge() {
+        let g = geometry(WINDOW, rail(), 3, 1, METRICS);
+        assert!(!g.closable);
+        for (i, row) in g.rows.iter().enumerate() {
+            let (x, y) = centre(*row);
+            assert_eq!(g.hit(x, y), Hit::Row(i));
+            assert_eq!(g.hit(row.right() - 1.0, row.y + INSET + 1.0), Hit::Row(i));
+        }
+        let (x, y) = centre(g.new_tab);
+        assert_eq!(g.hit(x, y), Hit::NewTab);
+        let (x, y) = centre(g.toggle);
+        assert_eq!(g.hit(x, y), Hit::Toggle);
+        assert_eq!(g.hit(51.0, 350.0), Hit::Blank, "the rail border is inert");
+        assert_eq!(g.hit(52.0, 350.0), Hit::Content);
+    }
+
+    #[test]
+    fn the_buttons_and_the_padding_are_told_apart() {
+        let g = geometry(WINDOW, Sidebar::default(), 2, 0, METRICS);
+        let (x, y) = centre(g.new_tab);
+        assert_eq!(g.hit(x, y), Hit::NewTab);
+        let (x, y) = centre(g.toggle);
+        assert_eq!(g.hit(x, y), Hit::Toggle);
+        assert_eq!(g.hit(2.0, 30.0), Hit::Blank, "left padding");
+        assert_eq!(g.hit(100.0, 3.0), Hit::Blank, "top padding");
+        assert_eq!(
+            g.hit(100.0, g.rows[0].bottom() + 1.0),
+            Hit::Blank,
+            "between two rows"
+        );
+        assert_eq!(g.hit(100.0, 400.0), Hit::Blank, "below the last row");
+        assert_eq!(g.hit(600.0, 400.0), Hit::Content);
+    }
+
+    #[test]
+    fn the_edge_straddles_the_border_and_wins_over_what_it_overlaps() {
+        let g = geometry(WINDOW, Sidebar::default(), 2, 0, METRICS);
+        let edge = g.edge.unwrap();
+        assert_eq!(edge, Rect::new(212.0, 0.0, 8.0, 700.0));
+
+        let row_y = g.rows[0].y + INSET + 2.0;
+        assert_eq!(g.hit(212.0, row_y), Hit::Edge, "inside the sidebar");
+        assert_eq!(g.hit(216.0, row_y), Hit::Edge, "on the first content pixel");
+        assert_eq!(g.hit(219.9, row_y), Hit::Edge, "inside the content");
+        assert_eq!(g.hit(220.0, row_y), Hit::Content, "past the hit area");
+        assert_eq!(g.hit(211.0, 500.0), Hit::Blank, "short of the hit area");
+        assert_eq!(g.hit(214.0, 699.0), Hit::Edge, "the whole height");
+    }
+
+    #[test]
+    fn the_edge_follows_the_width() {
+        let g = geometry(WINDOW, expanded(300.0), 1, 0, METRICS);
+        assert_eq!(g.hit(300.0, 100.0), Hit::Edge);
+        assert_eq!(g.hit(216.0, 100.0), Hit::Blank);
+        let (cx, cy) = centre(g.close(g.rows[0]));
+        assert!(
+            cx < g.edge.unwrap().x,
+            "the close button is clear of the edge"
+        );
+        assert_eq!(g.hit(cx, cy), Hit::Row(0));
+    }
+}
