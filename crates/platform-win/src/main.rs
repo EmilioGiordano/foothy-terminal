@@ -188,6 +188,42 @@ fn tab_key(key: &WKey, mods: Mods) -> Option<TabKey> {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RenameInput {
+    Edit(Key),
+    Confirm,
+    Cancel,
+    Ignore,
+    Leave,
+}
+
+fn rename_input(key: &WKey, text: Option<&str>, mods: Mods) -> RenameInput {
+    let palette = mods.ctrl
+        && mods.shift
+        && !mods.alt
+        && matches!(key, WKey::Character(c) if c.eq_ignore_ascii_case("p"));
+    if palette || tab_key(key, mods).is_some() {
+        return RenameInput::Leave;
+    }
+    // Ctrl with Alt is AltGr, which types characters: only one of the two is a
+    // shortcut, and it must not reach the name as a letter.
+    if mods.ctrl != mods.alt {
+        return RenameInput::Ignore;
+    }
+    match translate(key, text) {
+        Some(Key::Enter) => RenameInput::Confirm,
+        Some(Key::Escape) => RenameInput::Cancel,
+        Some(key) => RenameInput::Edit(key),
+        None => RenameInput::Ignore,
+    }
+}
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+fn is_double_click(last: Option<(Instant, usize)>, now: Instant, row: usize) -> bool {
+    last.is_some_and(|(at, on)| on == row && now.duration_since(at) < DOUBLE_CLICK)
+}
+
 fn warning_for(risk: Risk, text: &str) -> Option<String> {
     match risk {
         Risk::Safe => None,
@@ -383,6 +419,7 @@ struct App {
     focus_glyph: char,
     last_click: Option<(Instant, usize, usize)>,
     click_streak: u8,
+    side_click: Option<(Instant, usize)>,
     focused: bool,
     blink: Option<Duration>,
     blink_on: bool,
@@ -512,6 +549,7 @@ impl App {
             focus_glyph,
             last_click: None,
             click_streak: 0,
+            side_click: None,
             focused: true,
             blink: None,
             blink_on: true,
@@ -665,14 +703,72 @@ impl App {
         }
     }
 
+    fn rename_tab(&mut self) {
+        if self.sidebar.collapsed {
+            self.toggle_sidebar();
+        }
+        self.tabs.rename_start(&self.panes);
+        self.redraw_soon();
+    }
+
+    fn end_rename(&mut self, keep: bool) {
+        let ended = if keep {
+            self.tabs.rename_confirm()
+        } else {
+            self.tabs.rename_cancel()
+        };
+        if ended {
+            self.restart_blink();
+            self.redraw_soon();
+        }
+    }
+
+    fn key_goes_to_rename(&mut self, event: &KeyEvent) -> bool {
+        let text = event.text.as_ref().map(|s| s.as_str());
+        match rename_input(&event.logical_key, text, self.mods) {
+            RenameInput::Leave => {
+                self.end_rename(true);
+                return false;
+            }
+            RenameInput::Confirm => self.end_rename(true),
+            RenameInput::Cancel => self.end_rename(false),
+            RenameInput::Edit(key) => {
+                if self.tabs.rename_key(&key) {
+                    self.redraw_soon();
+                }
+            }
+            RenameInput::Ignore => {}
+        }
+        true
+    }
+
+    fn click_stays_in_rename(&mut self) -> bool {
+        let Some(row) = self.tabs.renaming() else {
+            return false;
+        };
+        if self.side_hit() == Hit::Row(row) {
+            return true;
+        }
+        self.end_rename(true);
+        false
+    }
+
     fn sidebar_press(&mut self, hit: Hit, event_loop: &ActiveEventLoop) {
+        let last = self.side_click.take();
         match hit {
             Hit::Edge => self.resizing_sidebar = true,
             Hit::Row(index) => {
+                let now = Instant::now();
                 if let Some(id) = self.tabs.id_at(index)
                     && self.tabs.activate(&mut self.panes, id)
                 {
                     self.tab_changed();
+                }
+                let on_screen = index == self.tabs.active_index();
+                if is_double_click(last, now, index) && on_screen && !self.sidebar.collapsed {
+                    self.rename_tab();
+                } else {
+                    self.side_click = Some((now, index));
                 }
             }
             Hit::Close(index) => {
@@ -1159,6 +1255,7 @@ impl App {
             palette::Action::ZoomOut => self.zoom(-1),
             palette::Action::ResetZoom => self.reset_zoom(),
             palette::Action::ScrollToTop => self.scroll_focused(Scroll::Top),
+            palette::Action::RenameTab => self.rename_tab(),
         }
     }
 
@@ -1268,7 +1365,7 @@ impl App {
     }
 
     fn cursor_look(&self) -> CursorLook {
-        if !self.focused {
+        if !self.focused || self.tabs.renaming().is_some() {
             return CursorLook::Hollow;
         }
         if !self.blink_on {
@@ -1546,6 +1643,14 @@ impl ApplicationHandler for App {
         if self.open.is_some() && self.palette_event(&event, event_loop) {
             return;
         }
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            ..
+        } = &event
+            && self.click_stays_in_rename()
+        {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
 
@@ -1554,6 +1659,7 @@ impl ApplicationHandler for App {
                 // The button release lands on whoever stole the focus, so a drag
                 // left armed here resumes on the next mouse move.
                 if !focused {
+                    self.end_rename(true);
                     self.dragging = None;
                     self.moving = None;
                     self.preview = None;
@@ -1586,6 +1692,10 @@ impl ApplicationHandler for App {
 
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
+                    return;
+                }
+
+                if self.tabs.renaming().is_some() && self.key_goes_to_rename(&event) {
                     return;
                 }
 
@@ -1839,7 +1949,7 @@ impl ApplicationHandler for App {
 
                     let now = Instant::now();
                     let same_spot = self.last_click.is_some_and(|(t, r, c)| {
-                        (r, c) == (row, col) && now.duration_since(t) < Duration::from_millis(400)
+                        (r, c) == (row, col) && now.duration_since(t) < DOUBLE_CLICK
                     });
                     self.click_streak = if same_spot {
                         (self.click_streak + 1).min(2)
@@ -2028,6 +2138,114 @@ mod tests {
 
     fn named(key: NamedKey) -> WKey {
         WKey::Named(key)
+    }
+
+    #[test]
+    fn while_a_tab_is_renamed_keys_edit_the_name() {
+        use RenameInput::{Cancel, Confirm, Edit, Ignore};
+        let alt_gr = Mods {
+            ctrl: true,
+            alt: true,
+            shift: false,
+        };
+
+        assert_eq!(
+            rename_input(&ch("a"), Some("a"), NONE),
+            Edit(Key::Char('a'))
+        );
+        assert_eq!(
+            rename_input(&ch("A"), Some("A"), SHIFT),
+            Edit(Key::Char('A'))
+        );
+        assert_eq!(
+            rename_input(&named(NamedKey::Space), Some(" "), NONE),
+            Edit(Key::Char(' '))
+        );
+        assert_eq!(
+            rename_input(&ch("@"), Some("@"), alt_gr),
+            Edit(Key::Char('@')),
+            "AltGr types a character"
+        );
+        for (key, edit) in [
+            (NamedKey::Backspace, Key::Backspace),
+            (NamedKey::Delete, Key::Delete),
+            (NamedKey::ArrowLeft, Key::Left),
+            (NamedKey::ArrowRight, Key::Right),
+            (NamedKey::Home, Key::Home),
+            (NamedKey::End, Key::End),
+        ] {
+            assert_eq!(rename_input(&named(key), None, NONE), Edit(edit), "{key:?}");
+        }
+        assert_eq!(
+            rename_input(&named(NamedKey::Enter), Some("\r"), NONE),
+            Confirm
+        );
+        assert_eq!(
+            rename_input(&named(NamedKey::Escape), Some("\x1b"), NONE),
+            Cancel
+        );
+        assert_eq!(rename_input(&named(NamedKey::Shift), None, SHIFT), Ignore);
+    }
+
+    #[test]
+    fn while_a_tab_is_renamed_a_shortcut_never_types_into_the_name() {
+        use RenameInput::{Ignore, Leave};
+        let alt = Mods {
+            ctrl: false,
+            alt: true,
+            shift: false,
+        };
+
+        for (key, text, mods) in [
+            (ch("c"), Some("\x03"), CTRL),
+            (ch("v"), Some("\x16"), CTRL),
+            (ch("a"), Some("\x01"), CTRL),
+            (ch("W"), None, CTRL_SHIFT),
+            (ch("0"), None, CTRL),
+            (named(NamedKey::ArrowRight), None, CTRL_SHIFT),
+            (named(NamedKey::Enter), Some("\r"), CTRL),
+            (named(NamedKey::ArrowLeft), None, alt),
+            (ch("x"), Some("x"), alt),
+            (named(NamedKey::Backspace), Some("\x08"), CTRL),
+        ] {
+            assert_eq!(
+                rename_input(&key, text, mods),
+                Ignore,
+                "{key:?} with {mods:?}"
+            );
+        }
+
+        for (key, mods) in [
+            (named(NamedKey::Tab), CTRL),
+            (named(NamedKey::Tab), CTRL_SHIFT),
+            (ch("T"), CTRL_SHIFT),
+            (ch("B"), CTRL_SHIFT),
+            (ch("2"), CTRL),
+            (named(NamedKey::PageUp), CTRL_SHIFT),
+            (ch("P"), CTRL_SHIFT),
+            (ch("p"), CTRL_SHIFT),
+        ] {
+            assert_eq!(
+                rename_input(&key, None, mods),
+                Leave,
+                "{key:?} with {mods:?} still has to run"
+            );
+        }
+        assert_eq!(rename_input(&ch("p"), Some("\x10"), CTRL), Ignore);
+    }
+
+    #[test]
+    fn a_second_click_renames_only_when_it_is_quick_and_on_the_same_row() {
+        let first = Instant::now();
+        let soon = first + DOUBLE_CLICK - Duration::from_millis(1);
+        assert!(is_double_click(Some((first, 2)), soon, 2));
+        assert!(is_double_click(Some((first, 0)), first, 0));
+        assert!(!is_double_click(None, first, 2), "the first click");
+        assert!(
+            !is_double_click(Some((first, 2)), first + DOUBLE_CLICK, 2),
+            "too slow"
+        );
+        assert!(!is_double_click(Some((first, 1)), soon, 2), "another row");
     }
 
     #[test]
