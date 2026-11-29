@@ -813,37 +813,32 @@ mod tests {
     }
 
     #[test]
-    fn equal_sharing_stays_inside_the_branch_that_changed() {
-        //   +-----+-----+      +-----+-----+
-        //   |     |  b  |      |     |  b  |
-        //   |  0  +-----+  ->  |  0  +--+--+
-        //   |     |  c  |      |     |c |d |
-        //   +-----+-----+      +-----+--+--+
+    fn a_split_shares_only_its_own_column() {
         let mut t = Tree::new();
         let b = t.split(0, Orientation::Horizontal).unwrap();
         let c = t.split(b, Orientation::Vertical).unwrap();
         assert!(t.resize(0, 0.2));
-        let d = t.split(c, Orientation::Horizontal).unwrap();
+        let d = t.split(c, Orientation::Vertical).unwrap();
         let l = t.layout(AREA);
         assert_close(l[&0].w, 70.0);
-        assert_close(l[&b].w, 30.0);
-        assert_close(l[&c].w, 15.0);
-        assert_close(l[&d].w, 15.0);
-        assert_close(l[&c].h, 50.0);
+        for p in [b, c, d] {
+            assert_close(l[&p].w, 30.0);
+            assert_close(l[&p].h, 100.0 / 3.0);
+        }
     }
 
     #[test]
-    fn moving_a_pane_into_a_row_shares_it_equally() {
+    fn a_close_shares_only_its_own_column() {
         let mut t = Tree::new();
         let b = t.split(0, Orientation::Horizontal).unwrap();
         let c = t.split(b, Orientation::Vertical).unwrap();
-        assert!(t.move_pane(c, 0, DropZone::Left));
+        let d = t.split(c, Orientation::Vertical).unwrap();
+        assert!(t.resize(0, 0.2));
+        assert!(t.close(d));
         let l = t.layout(AREA);
-        assert_eq!(l.len(), 3);
-        for p in [0, b, c] {
-            assert_close(l[&p].w, 100.0 / 3.0);
-            assert_close(l[&p].h, 100.0);
-        }
+        assert_close(l[&0].w, 70.0);
+        assert_close(l[&b].h, 50.0);
+        assert_close(l[&c].h, 50.0);
     }
 
     #[test]
@@ -863,6 +858,20 @@ mod tests {
         let l = t.layout(AREA);
         for p in [0, b, d, e] {
             assert_close(l[&p].w, 25.0);
+        }
+    }
+
+    #[test]
+    fn moving_a_pane_into_a_row_shares_it_equally() {
+        let mut t = Tree::new();
+        let b = t.split(0, Orientation::Horizontal).unwrap();
+        let c = t.split(b, Orientation::Vertical).unwrap();
+        assert!(t.move_pane(c, 0, DropZone::Left));
+        let l = t.layout(AREA);
+        assert_eq!(l.len(), 3);
+        for p in [0, b, c] {
+            assert_close(l[&p].w, 100.0 / 3.0);
+            assert_close(l[&p].h, 100.0);
         }
     }
 
@@ -1065,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_is_the_half_it_would_take() {
+    fn the_preview_marks_the_half_it_drops_into() {
         let mut t = Tree::new();
         t.split(0, Orientation::Horizontal);
         let (_, _, preview) = t.drop_target(45.0, 50.0, AREA, None).unwrap();
@@ -1306,16 +1315,16 @@ mod tests {
         let b = t.split(0, Orientation::Horizontal).unwrap();
         let c = t.split(b, Orientation::Vertical).unwrap();
         let d = t.split(c, Orientation::Vertical).unwrap();
-        assert!(t.resize(d, 0.2));
+        assert!(t.resize(c, 0.2));
 
         let l = t.layout(AREA);
         assert!(
-            l[&d].h > l[&b].h && l[&d].h > l[&c].h,
-            "d must be the tallest"
+            l[&c].h > l[&b].h && l[&c].h > l[&d].h,
+            "c must be the tallest"
         );
 
-        // d is last in tree order, so only the overlap can pick it.
-        assert_eq!(t.neighbour(0, Direction::Right, AREA), Some(d));
+        // The middle pane: neither first nor last in tree order can stand in for the overlap.
+        assert_eq!(t.neighbour(0, Direction::Right, AREA), Some(c));
     }
 
     #[test]
