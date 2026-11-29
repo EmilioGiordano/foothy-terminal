@@ -42,8 +42,8 @@ upstream/fcft/              font loading and glyph rasterisation
 When the relative path is absent, use the absolute one:
 
 ```
-C:\Users\giord\Desktop\Code-Projects\foot-terminal\upstream\foot
-C:\Users\giord\Desktop\Code-Projects\foot-terminal\upstream\fcft
+C:\Users\giord\OneDrive\Desktop\code-projects\Self-tools\foot-terminal\upstream\foot
+C:\Users\giord\OneDrive\Desktop\code-projects\Self-tools\foot-terminal\upstream\fcft
 ```
 
 Only if that is missing too, say so and stop rather than answering from memory. It is

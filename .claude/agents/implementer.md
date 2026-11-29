@@ -57,7 +57,7 @@ others it flagged.
   ```
 - Claims about what foot does are checked in its C source, never in its man page, which is
   stale. Cite `file:line`. `upstream/` is gitignored, so from a worktree use the main
-  checkout: `C:\Users\giord\Desktop\Code-Projects\foot-terminal\upstream\foot`. Never guess
+  checkout: `C:\Users\giord\OneDrive\Desktop\code-projects\Self-tools\foot-terminal\upstream\foot`. Never guess
   — if you cannot settle it from the source, report the open question instead.
 
 ## Traps that already cost time
