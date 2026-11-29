@@ -129,6 +129,23 @@ fn sidebar_from(state: &config_file::State) -> Sidebar {
     }
 }
 
+/// Reduced to the cases that paint differently, so moving within one of them
+/// does not repaint the window.
+fn hover_of(hit: Hit) -> Hit {
+    match hit {
+        Hit::Edge | Hit::Blank | Hit::Content => Hit::Content,
+        painted => painted,
+    }
+}
+
+fn side_cursor(hit: Hit) -> CursorIcon {
+    match hit {
+        Hit::Edge => CursorIcon::ColResize,
+        Hit::Row(_) | Hit::Close(_) | Hit::NewTab | Hit::Toggle => CursorIcon::Pointer,
+        Hit::Blank | Hit::Content => CursorIcon::Default,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabKey {
     New,
@@ -345,6 +362,7 @@ struct App {
     side: Geometry,
     side_hover: Hit,
     side_glyphs: sidebar::Glyphs,
+    resizing_sidebar: bool,
     home: Option<PathBuf>,
     mods: Mods,
     size: TermSize,
@@ -475,6 +493,7 @@ impl App {
             side,
             side_hover: Hit::Content,
             side_glyphs,
+            resizing_sidebar: false,
             home,
             mods: Mods::default(),
             size: TermSize::new(100, 30),
@@ -630,6 +649,44 @@ impl App {
         self.tab_changed();
     }
 
+    fn side_hit(&self) -> Hit {
+        self.side.hit(self.mouse.0 as f32, self.mouse.1 as f32)
+    }
+
+    /// The width is written once, here: a write per mouse move would hit the
+    /// disk at the pointer's rate.
+    fn end_sidebar_drag(&mut self) {
+        if !std::mem::take(&mut self.resizing_sidebar) {
+            return;
+        }
+        let width = Some(self.sidebar.width as u32);
+        if self.state.sidebar_width != width {
+            self.state.sidebar_width = width;
+            self.save_state(config_file::Field::SidebarWidth);
+        }
+    }
+
+    fn sidebar_press(&mut self, hit: Hit, event_loop: &ActiveEventLoop) {
+        match hit {
+            Hit::Edge => self.resizing_sidebar = true,
+            Hit::Row(index) => {
+                if let Some(id) = self.tabs.id_at(index)
+                    && self.tabs.activate(&mut self.panes, id)
+                {
+                    self.tab_changed();
+                }
+            }
+            Hit::Close(index) => {
+                if let Some(id) = self.tabs.id_at(index) {
+                    self.close_tab(id, event_loop);
+                }
+            }
+            Hit::NewTab => self.new_tab(),
+            Hit::Toggle => self.toggle_sidebar(),
+            Hit::Blank | Hit::Content => {}
+        }
+    }
+
     fn toggle_sidebar(&mut self) {
         self.sidebar.collapsed = !self.sidebar.collapsed;
         self.state.sidebar_collapsed = Some(self.sidebar.collapsed);
@@ -683,6 +740,9 @@ impl App {
             self.tabs.active_index(),
             side_metrics(&self.renderer),
         );
+        if !self.selecting {
+            self.side_hover = hover_of(self.side_hit());
+        }
         let area = self.content();
         if area.w <= 0.0 || area.h <= 0.0 {
             // A window no wider than the sidebar shows no pane: rectangles kept
@@ -837,6 +897,7 @@ impl App {
         self.moving = None;
         self.preview = None;
         self.selecting = false;
+        self.end_sidebar_drag();
         self.set_cursor(CursorIcon::Default);
         // A notice belongs to the session that produced it.
         self.status = None;
@@ -1500,6 +1561,7 @@ impl ApplicationHandler for App {
                     self.moving = None;
                     self.preview = None;
                     self.selecting = false;
+                    self.end_sidebar_drag();
                     self.set_cursor(CursorIcon::Default);
                 }
                 self.restart_blink();
@@ -1637,6 +1699,16 @@ impl ApplicationHandler for App {
                 let previous = self.mouse;
                 self.mouse = (position.x, position.y);
 
+                if self.resizing_sidebar {
+                    let width = layout::tabs::clamp_width(position.x as f32);
+                    if width != self.sidebar.width {
+                        self.sidebar.width = width;
+                        self.relayout();
+                        self.redraw_soon();
+                    }
+                    return;
+                }
+
                 if self.moving.is_some() {
                     let area = self.content();
                     let current = self.preview.as_ref().map(|p| p.target);
@@ -1677,6 +1749,24 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                // A selection dragged out over the sidebar is still a selection.
+                let side = if self.selecting {
+                    Hit::Content
+                } else {
+                    self.side_hit()
+                };
+                if hover_of(side) != self.side_hover {
+                    self.side_hover = hover_of(side);
+                    self.redraw_soon();
+                }
+                if side != Hit::Content {
+                    if self.hover_close.take().is_some() {
+                        self.redraw_soon();
+                    }
+                    self.set_cursor(side_cursor(side));
+                    return;
+                }
+
                 let over_close = self.close_button_at(position.x, position.y);
                 if over_close != self.hover_close {
                     self.hover_close = over_close;
@@ -1709,6 +1799,12 @@ impl ApplicationHandler for App {
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    let side = self.side_hit();
+                    if side != Hit::Content {
+                        self.sidebar_press(side, event_loop);
+                        return;
+                    }
+
                     // A divider takes precedence: its hit area overlaps the panes.
                     if let Some(d) = self.divider_at(self.mouse.0, self.mouse.1) {
                         self.dragging = Some(d.id);
@@ -1770,6 +1866,7 @@ impl ApplicationHandler for App {
                 ElementState::Released => {
                     self.selecting = false;
                     self.dragging = None;
+                    self.end_sidebar_drag();
 
                     if let Some(pane) = self.moving.take() {
                         // The landing slot comes from the target, not from the
@@ -1790,6 +1887,9 @@ impl ApplicationHandler for App {
                 button: MouseButton::Middle,
                 ..
             } => {
+                if self.side_hit() != Hit::Content {
+                    return;
+                }
                 self.paste();
                 self.redraw_soon();
             }
@@ -1809,7 +1909,7 @@ impl ApplicationHandler for App {
                         (p.y / self.renderer.cell_size().1 as f64) as i32
                     }
                 };
-                if lines == 0 {
+                if lines == 0 || self.side_hit() != Hit::Content {
                     return;
                 }
                 let target = self
@@ -1819,6 +1919,22 @@ impl ApplicationHandler for App {
                 if let Some(pane) = self.panes.panes.get_mut(&target) {
                     pane.term.scroll(Scroll::Delta(lines));
                     self.redraw_soon();
+                }
+            }
+
+            WindowEvent::CursorLeft { .. } => {
+                // A drag keeps reporting from outside the window and measures
+                // from the last position, so that one is left alone.
+                let dragging = self.dragging.is_some()
+                    || self.moving.is_some()
+                    || self.selecting
+                    || self.resizing_sidebar;
+                if !dragging {
+                    self.mouse = (-1.0, -1.0);
+                    if self.side_hover != Hit::Content {
+                        self.side_hover = Hit::Content;
+                        self.redraw_soon();
+                    }
                 }
             }
 
@@ -2014,6 +2130,27 @@ mod tests {
             TabKey::MoveDown,
         ] {
             assert!(!held.once_per_press(), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn only_what_paints_differently_counts_as_a_hover() {
+        for plain in [Hit::Edge, Hit::Blank, Hit::Content] {
+            assert_eq!(hover_of(plain), Hit::Content, "{plain:?}");
+        }
+        for painted in [Hit::Row(2), Hit::Close(2), Hit::NewTab, Hit::Toggle] {
+            assert_eq!(hover_of(painted), painted);
+        }
+    }
+
+    #[test]
+    fn the_pointer_says_what_a_click_on_the_sidebar_would_do() {
+        assert_eq!(side_cursor(Hit::Edge), CursorIcon::ColResize);
+        for clickable in [Hit::Row(0), Hit::Close(0), Hit::NewTab, Hit::Toggle] {
+            assert_eq!(side_cursor(clickable), CursorIcon::Pointer, "{clickable:?}");
+        }
+        for inert in [Hit::Blank, Hit::Content] {
+            assert_eq!(side_cursor(inert), CursorIcon::Default, "{inert:?}");
         }
     }
 
