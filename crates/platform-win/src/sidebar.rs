@@ -28,6 +28,7 @@ pub struct Item<'a> {
     pub path: &'a str,
     pub active: bool,
     pub activity: bool,
+    pub cursor: Option<usize>,
 }
 
 /// Picked at runtime: a font without the glyph draws tofu instead.
@@ -68,6 +69,10 @@ pub fn fit(text: &str, cols: usize, ellipsis: char) -> String {
     let mut out: String = text.chars().take(cols - 1).collect();
     out.push(ellipsis);
     out
+}
+
+fn first_shown(cursor: usize, cols: usize) -> usize {
+    (cursor + 1).saturating_sub(cols)
 }
 
 pub fn initials(title: &str, cols: usize) -> String {
@@ -178,7 +183,21 @@ impl Canvas<'_> {
         let shows_close = geo.closable && (item.active || hovered);
         let title_end = if shows_close { close.x } else { right };
         let title_fg = if item.active { TITLE_ACTIVE } else { TITLE };
-        self.text(text_x, y, title_end - text_x, item.title, title_fg, bg);
+        let title_w = title_end - text_x;
+        match item.cursor {
+            None => self.text(text_x, y, title_w, item.title, title_fg, bg),
+            Some(cursor) => {
+                let cols = self.cols(title_w);
+                let first = first_shown(cursor, cols);
+                let shown: String = item.title.chars().skip(first).take(cols).collect();
+                self.text(text_x, y, title_w, &shown, title_fg, bg);
+                if cols > 0 {
+                    let x = text_x + (cursor - first) as f32 * self.cw;
+                    let thick = (self.cw / 8.0).floor().clamp(1.0, 2.0);
+                    self.fill(Rect::new(x, y, thick, self.ch), ACCENT);
+                }
+            }
+        }
         self.text(text_x, y + self.ch, right - text_x, item.path, MUTED, bg);
 
         if shows_close {
@@ -353,6 +372,17 @@ mod tests {
             out
         }
 
+        fn beam(&self, r: Rect) -> Vec<(usize, usize)> {
+            (px(r.x)..px(r.x + r.w))
+                .filter_map(|x| {
+                    let lit = (px(r.y)..px(r.y + r.h))
+                        .filter(|y| self.buf[y * WIN.0 + x] == ACCENT)
+                        .count();
+                    (lit > 0).then_some((x - px(r.x), lit))
+                })
+                .collect()
+        }
+
         fn margins(&self, r: Rect, bg: u32) -> (usize, usize, usize, usize) {
             let (x0, y0, x1, y1) = (px(r.x), px(r.y), px(r.x + r.w), px(r.y + r.h));
             let mut ink = Vec::new();
@@ -402,14 +432,26 @@ mod tests {
             path: "HHH",
             active,
             activity,
+            cursor: None,
+        }
+    }
+
+    fn renaming<'a>(title: &'a str, cursor: usize) -> Item<'a> {
+        Item {
+            cursor: Some(cursor),
+            ..item(title, true, false)
         }
     }
 
     fn shoot(font_px: f32, sidebar: Sidebar, items: &[Item], hover: Hit) -> Shot {
+        let window = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
+        shoot_in(window, font_px, sidebar, items, hover)
+    }
+
+    fn shoot_in(window: Rect, font_px: f32, sidebar: Sidebar, items: &[Item], hover: Hit) -> Shot {
         let font = std::fs::read(crate::FONT_PATH).expect("the system font");
         let mut renderer = Renderer::new(&font, font_px, &config::default_palette()).unwrap();
         let (cw, ch) = renderer.cell_size();
-        let window = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
         let metrics = Metrics {
             cell_w: cw as f32,
             cell_h: ch as f32,
@@ -592,6 +634,7 @@ mod tests {
                 path: &long,
                 active: false,
                 activity: false,
+                cursor: None,
             },
             item("HH", true, false),
         ];
@@ -633,6 +676,156 @@ mod tests {
         assert_eq!(fit("abc", 1, '~'), "~");
         assert_eq!(fit("abc", 0, '~'), "");
         assert_eq!(fit("áéíóú", 4, '~'), "áéí~");
+    }
+
+    #[test]
+    fn the_name_being_edited_carries_a_beam_where_the_next_character_goes() {
+        let (cw, ch) = cell(24.0);
+        let thick = if cw >= 16.0 { 2 } else { 1 };
+        let plain = shoot(
+            24.0,
+            wide(),
+            &[item("HHHH", true, false), item("HH", false, false)],
+            Hit::Content,
+        );
+        let line = plain.title_line(plain.geo.rows[0]);
+        assert_eq!(plain.beam(line), [], "a name nobody is editing has no beam");
+
+        for cursor in [0, 2, 4] {
+            let items = [renaming("HHHH", cursor), item("HH", false, false)];
+            let s = shoot(24.0, wide(), &items, Hit::Content);
+            let x = cursor * cw as usize;
+            let expected: Vec<(usize, usize)> = (x..x + thick).map(|x| (x, ch as usize)).collect();
+            assert_eq!(s.beam(line), expected, "cursor {cursor}");
+
+            let same = s
+                .pixels(line)
+                .iter()
+                .zip(plain.pixels(line))
+                .all(|(edited, plain)| *edited == plain || *edited == ACCENT);
+            assert!(
+                same,
+                "the beam is all that sets the row apart, cursor {cursor}"
+            );
+            assert_eq!(s.beam(s.path_line(s.geo.rows[0])), []);
+            assert_eq!(s.beam(s.geo.rows[1]), [], "another tab's row");
+        }
+
+        let solid = "\u{2588}".repeat(4);
+        let inked = shoot(
+            24.0,
+            wide(),
+            &[item(&solid, true, false), item("HH", false, false)],
+            Hit::Content,
+        );
+        assert_eq!(
+            inked.at(line.x + 2.0 * cw, line.y + ch / 2.0),
+            TITLE_ACTIVE,
+            "the glyph must have ink where the beam goes"
+        );
+        let s = shoot(
+            24.0,
+            wide(),
+            &[renaming(&solid, 2), item("HH", false, false)],
+            Hit::Content,
+        );
+        let x = 2 * cw as usize;
+        let expected: Vec<(usize, usize)> = (x..x + thick).map(|x| (x, ch as usize)).collect();
+        assert_eq!(s.beam(line), expected, "the beam goes over the letter");
+    }
+
+    #[test]
+    fn a_name_longer_than_its_row_scrolls_to_keep_the_cursor_in_view() {
+        let (cw, _) = cell(24.0);
+        let other = || item("HH", false, false);
+        let probe = shoot(24.0, wide(), &[renaming("H", 0), other()], Hit::Content);
+        let row = probe.geo.rows[0];
+        let line = probe.title_line(row);
+        let name = Rect::new(line.x, line.y, probe.geo.close(row).x - line.x, line.h);
+        let cols = (name.w / cw).floor() as usize;
+        assert!(
+            (4..30).contains(&cols),
+            "the row must be shorter than the name: {cols}"
+        );
+
+        let long = format!("{}{}", "H".repeat(30), "I".repeat(30));
+        let shot = |title: &str, cursor: usize| {
+            shoot(
+                24.0,
+                wide(),
+                &[renaming(title, cursor), other()],
+                Hit::Content,
+            )
+        };
+        let cut = |from: usize| long.chars().skip(from).take(cols).collect::<String>();
+
+        let at_the_end = shot(&long, 60);
+        assert_eq!(
+            at_the_end.pixels(name),
+            shot(&"I".repeat(cols - 1), cols - 1).pixels(name),
+            "the tail, with room for the beam after it"
+        );
+        assert_eq!(
+            at_the_end.beam(name).first().map(|b| b.0),
+            Some((cols - 1) * cw as usize)
+        );
+        let right = at_the_end.geo.sidebar.w;
+        let outside = Rect::new(right, 0.0, WIN.0 as f32 - right, WIN.1 as f32);
+        assert_eq!(at_the_end.count(outside, |p| p != SENTINEL), 0);
+
+        let across = 30 + cols / 2;
+        assert_eq!(
+            shot(&long, across).pixels(name),
+            shot(&cut(across + 1 - cols), cols - 1).pixels(name),
+            "the cursor sits in the last column, over the letter it is before"
+        );
+        assert_ne!(
+            shot(&long, across).pixels(name),
+            at_the_end.pixels(name),
+            "the two windows show different letters"
+        );
+        assert_eq!(
+            shot(&long, 3).pixels(name),
+            shot(&cut(0), 3).pixels(name),
+            "a cursor that already fits scrolls nothing"
+        );
+        assert_eq!(
+            at_the_end.pixels(at_the_end.geo.close(row)),
+            probe.pixels(probe.geo.close(row)),
+            "the close glyph keeps its place"
+        );
+    }
+
+    #[test]
+    fn a_row_too_narrow_for_one_letter_draws_no_beam() {
+        let window = Rect::new(0.0, 0.0, 50.0, WIN.1 as f32);
+        let items = [renaming("HHHH", 2), item("HH", false, false)];
+        let s = shoot_in(window, 24.0, wide(), &items, Hit::Content);
+        let row = s.geo.rows[0];
+        let room = s.geo.close(row).x - s.title_line(row).x;
+        assert!(
+            room < s.cell.0,
+            "the name must have less than a cell: {room}"
+        );
+        assert!(
+            row.w > s.cell.0,
+            "and the row must still be there: {}",
+            row.w
+        );
+        assert_eq!(s.beam(s.title_line(row)), []);
+        let right = s.geo.sidebar.w;
+        let outside = Rect::new(right, 0.0, WIN.0 as f32 - right, WIN.1 as f32);
+        assert_eq!(s.count(outside, |p| p != SENTINEL), 0);
+    }
+
+    #[test]
+    fn the_first_letter_shown_leaves_the_cursor_inside_the_row() {
+        assert_eq!(first_shown(0, 5), 0);
+        assert_eq!(first_shown(4, 5), 0, "the beam fits in the last column");
+        assert_eq!(first_shown(5, 5), 1);
+        assert_eq!(first_shown(60, 5), 56);
+        assert_eq!(first_shown(0, 1), 0);
+        assert_eq!(first_shown(3, 1), 3);
     }
 
     #[test]

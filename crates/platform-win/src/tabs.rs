@@ -178,6 +178,7 @@ impl Tabs {
                     path: &meta.path,
                     active: *id == shown,
                     activity: meta.activity,
+                    cursor: None,
                 })
             })
             .collect()
