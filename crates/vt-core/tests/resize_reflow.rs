@@ -260,11 +260,12 @@ fn display_offset_never_exceeds_the_history_after_a_resize() {
         let mut t = terminal(10, 3);
         numbered(&mut t, 20);
         t.scroll(Scroll::Delta(9999));
+        assert!(t.display_offset() > 0, "the viewport never scrolled");
         t.resize(size(cols, rows));
         let history = t.term().grid().history_size();
         assert!(
-            t.display_offset() <= history,
-            "offset {} past history {history} at {cols}x{rows}",
+            t.display_offset() > 0 && t.display_offset() <= history,
+            "offset {} outside 1..={history} at {cols}x{rows}",
             t.display_offset()
         );
         for row in 0..rows {
