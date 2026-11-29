@@ -31,9 +31,21 @@ pub fn folder_name(dir: &Path) -> String {
     }
 }
 
+// Windows paths ignore case, and `Path::strip_prefix` does not.
+fn under<'a>(dir: &'a Path, base: &Path) -> Option<&'a Path> {
+    let folded = |part: &std::ffi::OsStr| part.to_string_lossy().to_lowercase();
+    let mut rest = dir.components();
+    for want in base.components() {
+        if folded(rest.next()?.as_os_str()) != folded(want.as_os_str()) {
+            return None;
+        }
+    }
+    Some(rest.as_path())
+}
+
 pub fn display_path(dir: &Path, home: Option<&Path>) -> String {
     if let Some(home) = home
-        && let Ok(rest) = dir.strip_prefix(home)
+        && let Some(rest) = under(dir, home)
     {
         return if rest.as_os_str().is_empty() {
             "~".to_string()
@@ -773,6 +785,27 @@ mod tests {
         assert_eq!(
             display_path(Path::new(r"C:\Users\ana\x"), None),
             r"C:\Users\ana\x"
+        );
+    }
+
+    #[test]
+    fn the_home_prefix_matches_whatever_its_case() {
+        let home = Path::new(r"C:\Users\José");
+        assert_eq!(
+            display_path(Path::new(r"c:\users\JOSÉ\Code"), Some(home)),
+            r"~\Code",
+            "the rest keeps the case it was given in"
+        );
+        assert_eq!(display_path(Path::new(r"c:\USERS\josé"), Some(home)), "~");
+        assert_eq!(
+            display_path(Path::new(r"c:\users\jos"), Some(home)),
+            r"c:\users\jos",
+            "a shorter name is another folder"
+        );
+        assert_eq!(
+            display_path(Path::new(r"d:\users\josé\code"), Some(home)),
+            r"d:\users\josé\code",
+            "another drive is not under home"
         );
     }
 
