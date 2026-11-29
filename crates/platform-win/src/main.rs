@@ -129,6 +129,48 @@ fn sidebar_from(state: &config_file::State) -> Sidebar {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabKey {
+    New,
+    Next,
+    Previous,
+    GoTo(usize),
+    MoveUp,
+    MoveDown,
+    ToggleSidebar,
+}
+
+impl TabKey {
+    /// A held key repeats: without this, Ctrl+Shift+T opens a shell per repeat.
+    fn once_per_press(self) -> bool {
+        matches!(self, TabKey::New | TabKey::ToggleSidebar)
+    }
+}
+
+/// Alt is refused: Windows reports AltGr as Ctrl+Alt, and AltGr types characters.
+fn tab_key(key: &WKey, mods: Mods) -> Option<TabKey> {
+    if !mods.ctrl || mods.alt {
+        return None;
+    }
+    Some(match (key, mods.shift) {
+        (WKey::Named(NamedKey::Tab), false) => TabKey::Next,
+        (WKey::Named(NamedKey::Tab), true) => TabKey::Previous,
+        (WKey::Named(NamedKey::PageUp), true) => TabKey::MoveUp,
+        (WKey::Named(NamedKey::PageDown), true) => TabKey::MoveDown,
+        (WKey::Character(c), true) if c.eq_ignore_ascii_case("t") => TabKey::New,
+        (WKey::Character(c), true) if c.eq_ignore_ascii_case("b") => TabKey::ToggleSidebar,
+        (WKey::Character(c), false) => {
+            let mut chars = c.chars();
+            let digit = chars.next()?.to_digit(10).filter(|d| *d >= 1)?;
+            if chars.next().is_some() {
+                return None;
+            }
+            TabKey::GoTo(digit as usize - 1)
+        }
+        _ => return None,
+    })
+}
+
 fn warning_for(risk: Risk, text: &str) -> Option<String> {
     match risk {
         Risk::Safe => None,
@@ -586,6 +628,35 @@ impl App {
         self.tabs
             .add(&mut self.panes, fresh, &shown, self.home.as_deref());
         self.tab_changed();
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar.collapsed = !self.sidebar.collapsed;
+        self.state.sidebar_collapsed = Some(self.sidebar.collapsed);
+        self.save_state(config_file::Field::SidebarCollapsed);
+        self.relayout();
+        self.redraw_soon();
+    }
+
+    fn tab_action(&mut self, action: TabKey) {
+        let changed = match action {
+            TabKey::New => {
+                self.new_tab();
+                return;
+            }
+            TabKey::ToggleSidebar => {
+                self.toggle_sidebar();
+                return;
+            }
+            TabKey::Next => self.tabs.select_next(&mut self.panes),
+            TabKey::Previous => self.tabs.select_previous(&mut self.panes),
+            TabKey::GoTo(index) => self.tabs.go_to(&mut self.panes, index),
+            TabKey::MoveUp => self.tabs.move_up(),
+            TabKey::MoveDown => self.tabs.move_down(),
+        };
+        if changed {
+            self.tab_changed();
+        }
     }
 
     /// The process walk runs here, when the user asks, and never on a timer.
@@ -1467,6 +1538,13 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                if let Some(action) = tab_key(&event.logical_key, self.mods) {
+                    if !(event.repeat && action.once_per_press()) {
+                        self.tab_action(action);
+                    }
+                    return;
+                }
+
                 if self.mods.ctrl && self.mods.shift {
                     if let Some(zone) = arrow_zone(&event.logical_key) {
                         self.split(zone);
@@ -1809,6 +1887,160 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CTRL: Mods = Mods {
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
+    const CTRL_SHIFT: Mods = Mods {
+        ctrl: true,
+        alt: false,
+        shift: true,
+    };
+    const SHIFT: Mods = Mods {
+        ctrl: false,
+        alt: false,
+        shift: true,
+    };
+    const NONE: Mods = Mods {
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+
+    fn ch(text: &str) -> WKey {
+        WKey::Character(text.into())
+    }
+
+    fn named(key: NamedKey) -> WKey {
+        WKey::Named(key)
+    }
+
+    #[test]
+    fn the_tab_shortcuts_map_to_their_actions() {
+        for t in ["t", "T"] {
+            assert_eq!(tab_key(&ch(t), CTRL_SHIFT), Some(TabKey::New), "{t}");
+        }
+        for b in ["b", "B"] {
+            assert_eq!(
+                tab_key(&ch(b), CTRL_SHIFT),
+                Some(TabKey::ToggleSidebar),
+                "{b}"
+            );
+        }
+        assert_eq!(tab_key(&named(NamedKey::Tab), CTRL), Some(TabKey::Next));
+        assert_eq!(
+            tab_key(&named(NamedKey::Tab), CTRL_SHIFT),
+            Some(TabKey::Previous)
+        );
+        assert_eq!(
+            tab_key(&named(NamedKey::PageUp), CTRL_SHIFT),
+            Some(TabKey::MoveUp)
+        );
+        assert_eq!(
+            tab_key(&named(NamedKey::PageDown), CTRL_SHIFT),
+            Some(TabKey::MoveDown)
+        );
+        for n in 1..=9usize {
+            assert_eq!(
+                tab_key(&ch(&n.to_string()), CTRL),
+                Some(TabKey::GoTo(n - 1)),
+                "Ctrl+{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tab_shortcuts_leave_every_other_shortcut_alone() {
+        for mods in [CTRL, CTRL_SHIFT] {
+            for key in ["c", "v", "p", "w", "C", "V", "P", "W", "+", "=", "-", "0"] {
+                assert_eq!(tab_key(&ch(key), mods), None, "{key} with {mods:?}");
+            }
+            for arrow in [
+                NamedKey::ArrowLeft,
+                NamedKey::ArrowRight,
+                NamedKey::ArrowUp,
+                NamedKey::ArrowDown,
+            ] {
+                assert_eq!(tab_key(&named(arrow), mods), None, "{arrow:?}");
+            }
+        }
+        for key in [NamedKey::PageUp, NamedKey::PageDown] {
+            assert_eq!(tab_key(&named(key), SHIFT), None, "Shift+{key:?} scrolls");
+            assert_eq!(tab_key(&named(key), CTRL), None, "Ctrl+{key:?}");
+        }
+        assert_eq!(tab_key(&ch("t"), CTRL), None, "Ctrl+T is the shell's");
+        assert_eq!(tab_key(&ch("b"), CTRL), None, "Ctrl+B is the shell's");
+        assert_eq!(tab_key(&ch("1"), CTRL_SHIFT), None);
+        assert_eq!(tab_key(&ch("12"), CTRL), None);
+        assert_eq!(tab_key(&ch("x"), CTRL), None);
+    }
+
+    #[test]
+    fn nothing_is_a_tab_shortcut_without_ctrl_or_with_alt() {
+        let keys = [
+            ch("t"),
+            ch("b"),
+            ch("1"),
+            named(NamedKey::Tab),
+            named(NamedKey::PageUp),
+            named(NamedKey::PageDown),
+        ];
+        for key in &keys {
+            for mods in [NONE, SHIFT] {
+                assert_eq!(tab_key(key, mods), None, "{key:?} with {mods:?}");
+            }
+            for shift in [false, true] {
+                let alt_gr = Mods {
+                    ctrl: true,
+                    alt: true,
+                    shift,
+                };
+                assert_eq!(tab_key(key, alt_gr), None, "{key:?} with AltGr");
+            }
+        }
+    }
+
+    #[test]
+    fn only_opening_a_tab_and_toggling_the_sidebar_ignore_key_repeat() {
+        assert!(TabKey::New.once_per_press());
+        assert!(TabKey::ToggleSidebar.once_per_press());
+        for held in [
+            TabKey::Next,
+            TabKey::Previous,
+            TabKey::GoTo(3),
+            TabKey::MoveUp,
+            TabKey::MoveDown,
+        ] {
+            assert!(!held.once_per_press(), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn the_saved_sidebar_is_clamped_and_defaults_to_expanded() {
+        let state = |width, collapsed| config_file::State {
+            sidebar_width: width,
+            sidebar_collapsed: collapsed,
+            ..Default::default()
+        };
+        assert_eq!(sidebar_from(&state(None, None)), Sidebar::default());
+        assert_eq!(
+            sidebar_from(&state(Some(300), Some(true))),
+            Sidebar {
+                width: 300.0,
+                collapsed: true,
+            }
+        );
+        assert_eq!(
+            sidebar_from(&state(Some(5), Some(false))).width,
+            layout::tabs::MIN_WIDTH
+        );
+        assert_eq!(
+            sidebar_from(&state(Some(90_000), None)).width,
+            layout::tabs::MAX_WIDTH
+        );
+    }
 
     #[test]
     fn an_unreadable_and_an_unparsable_font_both_fall_back() {
