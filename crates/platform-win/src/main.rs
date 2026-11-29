@@ -218,6 +218,37 @@ fn rename_input(key: &WKey, text: Option<&str>, mods: Mods) -> RenameInput {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabMenu {
+    Rename,
+    Close,
+}
+
+const TAB_MENU: [(TabMenu, &str); 2] = [
+    (TabMenu::Rename, "Rename tab"),
+    (TabMenu::Close, "Close tab"),
+];
+
+// Ids start at 1: the menu answers 0 when it is dismissed.
+fn tab_menu_items() -> Vec<(u32, &'static str)> {
+    (1..)
+        .zip(TAB_MENU)
+        .map(|(id, (_, label))| (id, label))
+        .collect()
+}
+
+fn tab_menu_pick(picked: u32) -> Option<TabMenu> {
+    let index = (picked as usize).checked_sub(1)?;
+    TAB_MENU.get(index).map(|(action, _)| *action)
+}
+
+fn tab_menu_row(hit: Hit) -> Option<usize> {
+    match hit {
+        Hit::Row(index) | Hit::Close(index) => Some(index),
+        Hit::Content | Hit::Edge | Hit::NewTab | Hit::Toggle | Hit::Blank => None,
+    }
+}
+
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 fn is_double_click(last: Option<(Instant, usize)>, now: Instant, row: usize) -> bool {
@@ -751,6 +782,23 @@ impl App {
         }
         self.end_rename(true);
         false
+    }
+
+    fn tab_menu(&mut self, index: usize, event_loop: &ActiveEventLoop) {
+        let Some(id) = self.tabs.id_at(index) else {
+            return;
+        };
+        let picked = chrome::popup_menu(self.hwnd as _, &tab_menu_items());
+        match tab_menu_pick(picked) {
+            Some(TabMenu::Rename) => {
+                if self.tabs.activate(&mut self.panes, id) {
+                    self.tab_changed();
+                }
+                self.rename_tab();
+            }
+            Some(TabMenu::Close) => self.close_tab(id, event_loop),
+            None => {}
+        }
     }
 
     fn sidebar_press(&mut self, hit: Hit, event_loop: &ActiveEventLoop) {
@@ -2001,6 +2049,16 @@ impl ApplicationHandler for App {
                 self.redraw_soon();
             }
 
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if let Some(index) = tab_menu_row(self.side_hit()) {
+                    self.tab_menu(index, event_loop);
+                }
+            }
+
             WindowEvent::MouseWheel { delta, .. } if self.mods.ctrl => {
                 let up = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y > 0.0,
@@ -2232,6 +2290,38 @@ mod tests {
             );
         }
         assert_eq!(rename_input(&ch("p"), Some("\x10"), CTRL), Ignore);
+    }
+
+    #[test]
+    fn every_entry_of_the_tab_menu_runs_the_action_its_label_names() {
+        let items = tab_menu_items();
+        assert_eq!(items, [(1, "Rename tab"), (2, "Close tab")]);
+        let picks: Vec<Option<TabMenu>> = items.iter().map(|(id, _)| tab_menu_pick(*id)).collect();
+        assert_eq!(picks, [Some(TabMenu::Rename), Some(TabMenu::Close)]);
+
+        assert_eq!(tab_menu_pick(0), None, "the menu was dismissed");
+        assert_eq!(tab_menu_pick(3), None);
+        assert_eq!(tab_menu_pick(u32::MAX), None);
+    }
+
+    #[test]
+    fn a_right_click_opens_the_tab_menu_only_on_a_tab() {
+        assert_eq!(tab_menu_row(Hit::Row(3)), Some(3));
+        assert_eq!(tab_menu_row(Hit::Row(0)), Some(0));
+        assert_eq!(
+            tab_menu_row(Hit::Close(2)),
+            Some(2),
+            "the cross is part of its row"
+        );
+        for elsewhere in [
+            Hit::Content,
+            Hit::Edge,
+            Hit::NewTab,
+            Hit::Toggle,
+            Hit::Blank,
+        ] {
+            assert_eq!(tab_menu_row(elsewhere), None, "{elsewhere:?}");
+        }
     }
 
     #[test]
