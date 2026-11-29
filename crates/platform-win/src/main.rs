@@ -55,10 +55,8 @@ fn prompt_command(cfg: &config::Config, renderer: &Renderer) -> Option<String> {
         return None;
     }
     let glyphs = prompt::Glyphs::pick(|c| renderer.has_glyph(c));
-    let colors = config::chip_colors(&cfg.colors, cfg.prompt_style);
     Some(prompt::encoded_command(&prompt::script(
         &glyphs,
-        &colors,
         Some(&config_file::chip_path()),
     )))
 }
@@ -68,8 +66,7 @@ fn chip_values(cfg: &config::Config, renderer: &Renderer) -> Option<String> {
         return None;
     }
     let glyphs = prompt::Glyphs::pick(|c| renderer.has_glyph(c));
-    let colors = config::chip_colors(&cfg.colors, cfg.prompt_style);
-    Some(prompt::values_file(&glyphs, &colors))
+    Some(prompt::values_file(&glyphs))
 }
 
 // The palette clips a note to the overlay width, so the path and the error go
@@ -100,14 +97,36 @@ fn preview(text: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CtrlC {
+    Copy,
+    CopyOrInterrupt,
+    Interrupt,
+}
+
+/// Ctrl+Shift+C must never reach `input::encode`, which sends 0x03. A
+/// click-only selection holds no text, so plain Ctrl+C lets the copy decide.
+fn ctrl_c_action(shift: bool, has_selection: bool) -> CtrlC {
+    match (shift, has_selection) {
+        (true, _) => CtrlC::Copy,
+        (false, true) => CtrlC::CopyOrInterrupt,
+        (false, false) => CtrlC::Interrupt,
+    }
+}
+
 fn warning_for(risk: Risk, text: &str) -> Option<String> {
     match risk {
         Risk::Safe => None,
-        Risk::WouldExecute { lines } => Some(format!(
-            "You are about to paste {lines} lines.\n\n\
-             The running program did not ask for bracketed paste, so every line break \
-             runs just as if you had pressed Enter.\n\n\
+        Risk::MultiLine { lines, bracketed } => Some(format!(
+            "You are about to paste {lines} lines.\n\n{}\n\n\
              It starts with:\n    {}\n\nPaste anyway?",
+            if bracketed {
+                "The running program asked for bracketed paste, so it should receive the \
+                 line breaks as text rather than run them. It is free to run them anyway."
+            } else {
+                "The running program did not ask for bracketed paste, so every line break \
+                 runs just as if you had pressed Enter."
+            },
             preview(text)
         )),
         Risk::Large { bytes } => Some(format!(
@@ -341,6 +360,7 @@ impl App {
         let mut renderer = build_renderer(cfg.font.as_deref(), cfg.font_size, &cfg.colors.palette)?;
         renderer.set_padding(cfg.pad as usize);
         renderer.set_colors(cfg.colors.foreground, cfg.colors.background);
+        renderer.set_color_aliases(&config::chip_aliases(&cfg.colors, cfg.prompt_style));
         let header_h = renderer.header_height();
         let cell_w = renderer.cell_size().0;
         let pick = |candidates: &[char], fallback: char| {
@@ -534,12 +554,16 @@ impl App {
         for (id, rect) in rects {
             let (_, term_area) = self.panes.chrome(rect, show);
             let size = self.renderer.grid_size(term_area.w, term_area.h);
-            if let Some(pane) = self.panes.panes.get_mut(&id)
-                && pane.term.size() != size
-            {
+            if let Some(pane) = self.panes.panes.get_mut(&id) {
+                let before = pane.term.size();
                 pane.term.resize(size);
-                if let Some(pty) = pane.pty.as_ref() {
-                    let _ = pty.resize(size);
+                let after = pane.term.size();
+                // The grid clamps its width, so the PTY must follow what it took:
+                // given the unclamped size the shell draws at the wrong width.
+                if after != before
+                    && let Some(pty) = pane.pty.as_ref()
+                {
+                    let _ = pty.resize(after);
                 }
             }
         }
@@ -694,9 +718,9 @@ impl App {
         self.renderer
             .set_colors(cfg.colors.foreground, cfg.colors.background);
         self.renderer.set_palette(&cfg.colors.palette);
-        // The values baked into the script are what a pane that cannot read
-        // the chip file falls back to, so a theme change has to rebuild them.
-        self.panes.set_prompt(prompt_command(cfg, &self.renderer));
+        // Without this the chip paints its sentinels raw.
+        self.renderer
+            .set_color_aliases(&config::chip_aliases(&cfg.colors, cfg.prompt_style));
         if self.hwnd != 0 {
             chrome::set_dark_titlebar(self.hwnd as _, cfg.variant == config::Variant::Dark);
         }
@@ -1005,7 +1029,7 @@ impl App {
         if bracketed {
             self.send(&paste::bracket(&text));
         } else {
-            self.send(text.as_bytes());
+            self.send(paste::sanitize(&text, false).as_bytes());
         }
         if let Some(pane) = self.panes.focused_mut() {
             pane.term.scroll(Scroll::Bottom);
@@ -1329,8 +1353,8 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::Resized(size) => {
-                // Minimising reports 0x0; resizing to it clamps every grid to one
-                // column and reflows the scrollback through it, destroying it.
+                // Minimising reports 0x0; resizing to it reflows every scrollback
+                // through the minimum grid, destroying it.
                 if size.width == 0 || size.height == 0 {
                     return;
                 }
@@ -1399,10 +1423,17 @@ impl ApplicationHandler for App {
                         self.panes.focused().is_some_and(|p| p.term.has_selection());
                     match &event.logical_key {
                         WKey::Character(c) if c.eq_ignore_ascii_case("c") => {
-                            // Ctrl+C only copies when there is a selection;
-                            // otherwise it must stay SIGINT.
-                            if (self.mods.shift || has_selection) && self.copy() {
-                                return;
+                            match ctrl_c_action(self.mods.shift, has_selection) {
+                                CtrlC::Copy => {
+                                    self.copy();
+                                    return;
+                                }
+                                CtrlC::CopyOrInterrupt => {
+                                    if self.copy() {
+                                        return;
+                                    }
+                                }
+                                CtrlC::Interrupt => {}
                             }
                         }
                         WKey::Character(c) if c.eq_ignore_ascii_case("v") => {
@@ -1779,6 +1810,29 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_c_never_interrupts() {
+        assert_eq!(ctrl_c_action(true, true), CtrlC::Copy);
+        assert_eq!(ctrl_c_action(true, false), CtrlC::Copy);
+    }
+
+    #[test]
+    fn ctrl_c_copies_a_selection_and_otherwise_interrupts() {
+        assert_eq!(ctrl_c_action(false, true), CtrlC::CopyOrInterrupt);
+        assert_eq!(ctrl_c_action(false, false), CtrlC::Interrupt);
+    }
+
+    #[test]
+    fn ctrl_shift_c_never_yields_interrupt() {
+        for has_selection in [true, false] {
+            assert_ne!(
+                ctrl_c_action(true, has_selection),
+                CtrlC::Interrupt,
+                "has_selection={has_selection} would send 0x03"
+            );
+        }
+    }
+
+    #[test]
     fn safe_paste_asks_nothing() {
         assert_eq!(warning_for(Risk::Safe, "cargo build"), None);
     }
@@ -1786,9 +1840,31 @@ mod tests {
     #[test]
     fn multiline_warning_names_the_line_count_and_shows_the_start() {
         let text = "rm -rf /tmp/rubbish\ncargo build\n";
-        let msg = warning_for(Risk::WouldExecute { lines: 3 }, text).unwrap();
+        let msg = warning_for(
+            Risk::MultiLine {
+                lines: 3,
+                bracketed: false,
+            },
+            text,
+        )
+        .unwrap();
         assert!(msg.contains("3 lines"), "{msg}");
         assert!(msg.contains("rm -rf /tmp/rubbish"), "{msg}");
+        assert!(msg.contains("did not ask for bracketed paste"), "{msg}");
+    }
+
+    #[test]
+    fn a_bracketed_multiline_paste_is_not_told_the_program_refused_brackets() {
+        let msg = warning_for(
+            Risk::MultiLine {
+                lines: 50,
+                bracketed: true,
+            },
+            "one\ntwo",
+        )
+        .unwrap();
+        assert!(msg.contains("50 lines"), "{msg}");
+        assert!(!msg.contains("did not ask"), "{msg}");
     }
 
     #[test]
