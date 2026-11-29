@@ -219,6 +219,18 @@ function global:prompt {
   if ($b) { $out += $c['branch-on'] + $b + $c['branch-off'] }
   $out += "${e}[0m"
 
+  # OSC 7. Not Write-Host, which would put a newline after the sequence.
+  if ($PWD.Provider.Name -eq 'FileSystem') {
+    try {
+      $d = $PWD.ProviderPath.Replace('\', '/')
+      if (-not $d.StartsWith('/')) { $d = '/' + $d }
+      $u = [uri]::EscapeDataString($d).Replace('%2F', '/').Replace('%3A', ':')
+      $n = $env:COMPUTERNAME
+      if ($n -notmatch '^[A-Za-z0-9.-]+$') { $n = '' }
+      [Console]::Write("${e}]7;file://" + $n + $u + "${e}\")
+    } catch { }
+  }
+
   # The chip goes out as ordinary output and only the chevron is returned as the
   # prompt. A prompt PSReadLine believes is one line but that wraps after a
   # resize puts its cursor arithmetic out by a row, and it then reads part of
@@ -389,6 +401,66 @@ mod tests {
         let s = script(&Glyphs::pick(cascadia), None);
         assert!(s.contains("${e}["));
         assert!(!s.contains("$e["));
+    }
+
+    #[test]
+    fn powershell_reports_a_directory_the_terminal_reads_back() {
+        use std::time::{Duration, Instant};
+        use vt_core::pty::Pty;
+        use vt_core::{TermSize, Terminal};
+
+        // `%20` in the name is the trap: unescaped, it reads back as a space.
+        let root = std::env::temp_dir().join(format!("foothy-osc7-{}", std::process::id()));
+        let dir = root.join("a\u{f1}o 100%20 #1");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let size = TermSize::new(100, 20);
+        let mut cmd = portable_pty::CommandBuilder::new("powershell.exe");
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NoExit",
+            "-EncodedCommand",
+            &encoded_command(&script(&Glyphs::pick(cascadia), None)),
+        ]);
+        cmd.cwd(&dir);
+        let mut pty = Pty::spawn(cmd, size).expect("spawn");
+        let mut term = Terminal::new(size);
+        term.set_local_host(std::env::var("COMPUTERNAME").ok().as_deref());
+
+        let glyphs = Glyphs::pick(cascadia);
+        let prompted = |term: &Terminal| term.screen_text().contains(glyphs.chevron);
+        let mut reported = None;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while (reported.is_none() || !prompted(&term)) && Instant::now() < deadline {
+            let bytes = pty.drain(10).bytes;
+            if bytes.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            term.feed(&bytes);
+            let replies = term.take_pty_replies();
+            if !replies.is_empty() {
+                let _ = pty.write(&replies);
+            }
+            reported = term.take_cwd().or(reported);
+        }
+        let screen = term.screen_text();
+        // The shell holds its directory open until it is gone.
+        let _ = pty.write(b"exit\r");
+        let gone = Instant::now() + Duration::from_secs(10);
+        while pty.child_exited().is_none() && Instant::now() < gone {
+            let _ = pty.drain(10);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(reported, Some(dir));
+        let first = screen.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with(glyphs.pill_left),
+            "the report must not move the chip off the first row: {screen:?}"
+        );
     }
 
     /// Every truecolor value the script names, as `38;2;r;g;b` or `48;2;r;g;b`.
