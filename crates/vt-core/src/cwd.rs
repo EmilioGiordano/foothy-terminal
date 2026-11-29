@@ -116,8 +116,13 @@ fn percent_decoded(text: &[u8]) -> Vec<u8> {
     out
 }
 
+fn is_format(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
 fn windows_path(path: &str) -> Option<PathBuf> {
-    if path.chars().any(char::is_control) {
+    // Bidi overrides would reorder the tab name inside the native close dialog.
+    if path.chars().any(|c| c.is_control() || is_format(c)) {
         return None;
     }
     let path = path.replace('/', "\\");
@@ -267,6 +272,9 @@ mod tests {
             "file:///C:/nul%00",
             "file:///C:/esc%1B",
             "file:///C:/del%7F",
+            "file:///C:/x%E2%80%AEtxt.exe",
+            "file:///C:/zero%E2%80%8Bwidth",
+            "file:///C:/isolate%E2%81%A6x",
         ] {
             assert_eq!(told(uri), None, "{uri:?}");
         }
