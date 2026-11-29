@@ -11,7 +11,7 @@ When a claim about foot matters, read `upstream/foot/` rather than its documenta
 `upstream/` is gitignored, so it does not exist in a worktree. From one, use the absolute path:
 
 ```
-C:\Users\giord\Desktop\Code-Projects\foot-terminal\upstream\foot
+C:\Users\giord\OneDrive\Desktop\code-projects\Self-tools\foot-terminal\upstream\foot
 ```
 
 ---
@@ -127,7 +127,7 @@ Some non-ASCII is a fixture, not prose: `'ñ'` in a UTF-8 test, `áéñüÇ` in 
 After any change that needs compiling, build release and copy it over:
 
 ```
-C:\Users\giord\Desktop\Code-Projects\foot-terminal-build\foot-win.exe
+C:\Users\giord\OneDrive\Desktop\code-projects\Self-tools\foot-terminal-build\foot-win.exe
 ```
 
 `BUILD.txt` beside it records the branch, the commit and the time. Emilio tests in a real window and should not have to find the file.
