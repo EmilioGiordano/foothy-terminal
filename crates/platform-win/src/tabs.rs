@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use input::Key;
+use input::field::Field;
 use layout::Rect;
 use layout::tabs::{Strip, TabId};
 
@@ -13,6 +15,7 @@ struct Meta {
     dir: Option<PathBuf>,
     folder: String,
     path: String,
+    name: Option<String>,
     activity: bool,
 }
 
@@ -27,7 +30,24 @@ impl Meta {
     }
 
     fn title(&self) -> &str {
-        &self.folder
+        self.name.as_deref().unwrap_or(&self.folder)
+    }
+}
+
+struct Rename {
+    tab: TabId,
+    field: Field,
+    was: String,
+}
+
+fn renamed(typed: &str, was: &str, custom: Option<String>) -> Option<String> {
+    let name = typed.trim();
+    if name.is_empty() {
+        None
+    } else if typed == was {
+        custom
+    } else {
+        Some(name.to_string())
     }
 }
 
@@ -116,6 +136,7 @@ pub struct Tabs {
     background: HashMap<TabId, Panes>,
     meta: HashMap<TabId, Meta>,
     home: Option<PathBuf>,
+    rename: Option<Rename>,
 }
 
 impl Tabs {
@@ -127,6 +148,7 @@ impl Tabs {
             background: HashMap::new(),
             meta,
             home,
+            rename: None,
         }
     }
 
@@ -173,18 +195,54 @@ impl Tabs {
             .iter()
             .filter_map(|id| {
                 let meta = self.meta.get(id)?;
+                let edit = self.rename.as_ref().filter(|r| r.tab == *id);
                 Some(Item {
-                    title: meta.title(),
+                    title: edit.map_or(meta.title(), |r| r.field.text()),
                     path: &meta.path,
                     active: *id == shown,
                     activity: meta.activity,
-                    cursor: None,
+                    cursor: edit.map(|r| r.field.cursor()),
                 })
             })
             .collect()
     }
 
+    pub fn renaming(&self) -> Option<usize> {
+        let tab = self.rename.as_ref()?.tab;
+        self.strip.tabs().iter().position(|id| *id == tab)
+    }
+
+    pub fn rename_start(&mut self, active: &Panes) {
+        self.rename_confirm();
+        let tab = self.strip.active();
+        let was = self.title(active, tab).to_string();
+        self.rename = Some(Rename {
+            tab,
+            field: Field::new(&was),
+            was,
+        });
+    }
+
+    pub fn rename_key(&mut self, key: &Key) -> bool {
+        self.rename.as_mut().is_some_and(|r| r.field.key(key))
+    }
+
+    pub fn rename_confirm(&mut self) -> bool {
+        let Some(edit) = self.rename.take() else {
+            return false;
+        };
+        if let Some(meta) = self.meta.get_mut(&edit.tab) {
+            meta.name = renamed(edit.field.text(), &edit.was, meta.name.take());
+        }
+        true
+    }
+
+    pub fn rename_cancel(&mut self) -> bool {
+        self.rename.take().is_some()
+    }
+
     pub fn add(&mut self, active: &mut Panes, fresh: Panes) -> TabId {
+        self.rename_confirm();
         let was = self.strip.active();
         let id = self.strip.add();
         self.meta.insert(id, Meta::default());
@@ -202,6 +260,7 @@ impl Tabs {
             self.strip.activate(was);
             return false;
         };
+        self.rename_confirm();
         self.background
             .insert(was, std::mem::replace(active, incoming));
         if let Some(meta) = self.meta.get_mut(&now) {
@@ -249,6 +308,9 @@ impl Tabs {
             return false;
         }
         self.meta.remove(&id);
+        if self.rename.as_ref().is_some_and(|r| r.tab == id) {
+            self.rename = None;
+        }
         if id != was {
             self.background.remove(&id);
             return true;
@@ -386,6 +448,21 @@ mod tests {
             items[index].title.to_string(),
             items[index].path.to_string(),
         )
+    }
+
+    fn type_in(tabs: &mut Tabs, text: &str) {
+        for c in text.chars() {
+            assert!(tabs.rename_key(&Key::Char(c)), "{c:?} was not taken");
+        }
+    }
+
+    fn rename(tabs: &mut Tabs, active: &Panes, name: &str) {
+        tabs.rename_start(active);
+        while !tabs.items(active).iter().any(|i| i.cursor == Some(0)) {
+            assert!(tabs.rename_key(&Key::Backspace));
+        }
+        type_in(tabs, name);
+        assert!(tabs.rename_confirm());
     }
 
     fn tag(p: &Panes) -> &str {
@@ -924,6 +1001,206 @@ mod tests {
         );
         active.focus = 0;
         assert_eq!(row(&mut tabs, &active, 0).0, "left", "and back");
+    }
+
+    #[test]
+    fn a_renamed_tab_keeps_its_name_while_its_path_follows_the_shell() {
+        let home = Path::new(r"C:\Users\ana");
+        let mut tabs = Tabs::new(Some(home.to_path_buf()));
+        let (mut active, wire) = on_a_wire(&home.join("code"));
+
+        rename(&mut tabs, &active, "build");
+        assert_eq!(
+            row(&mut tabs, &active, 0),
+            ("build".into(), r"~\code".into())
+        );
+        let shown = tabs.active();
+        assert_eq!(tabs.title(&active, shown), "build");
+
+        wire.say(&report(&home.join("other")));
+        tabs.pump(&mut active, Instant::now());
+        assert_eq!(
+            row(&mut tabs, &active, 0),
+            ("build".into(), r"~\other".into()),
+            "a name the user gave is not the shell's to change"
+        );
+    }
+
+    #[test]
+    fn confirming_an_empty_name_hands_the_title_back_to_the_folder() {
+        let home = Path::new(r"C:\Users\ana");
+        for blank in ["", "   "] {
+            let mut tabs = Tabs::new(Some(home.to_path_buf()));
+            let (mut active, wire) = on_a_wire(&home.join("code"));
+            rename(&mut tabs, &active, "build");
+            rename(&mut tabs, &active, blank);
+            assert_eq!(row(&mut tabs, &active, 0).0, "code", "{blank:?}");
+
+            wire.say(&report(&home.join("other")));
+            tabs.pump(&mut active, Instant::now());
+            assert_eq!(row(&mut tabs, &active, 0).0, "other", "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_confirmed_as_it_was_pins_nothing() {
+        let home = Path::new(r"C:\Users\ana");
+        let mut tabs = Tabs::new(Some(home.to_path_buf()));
+        let (mut active, wire) = on_a_wire(&home.join("code"));
+
+        tabs.rename_start(&active);
+        assert_eq!(tabs.renaming(), Some(0));
+        assert!(tabs.rename_confirm());
+        assert_eq!(tabs.renaming(), None);
+        assert!(!tabs.rename_confirm(), "there is nothing left to confirm");
+        wire.say(&report(&home.join("other")));
+        tabs.pump(&mut active, Instant::now());
+        assert_eq!(
+            row(&mut tabs, &active, 0).0,
+            "other",
+            "looking at a name must not freeze it"
+        );
+
+        rename(&mut tabs, &active, "build");
+        tabs.rename_start(&active);
+        assert!(tabs.rename_confirm());
+        assert_eq!(row(&mut tabs, &active, 0).0, "build");
+    }
+
+    #[test]
+    fn the_rule_for_a_confirmed_name() {
+        let kept = Some("kept".to_string());
+        assert_eq!(renamed("build", "code", None), Some("build".into()));
+        assert_eq!(renamed("build", "kept", kept.clone()), Some("build".into()));
+        assert_eq!(renamed("  build  ", "code", None), Some("build".into()));
+        assert_eq!(renamed("my build", "code", None), Some("my build".into()));
+        assert_eq!(renamed("code", "code", None), None);
+        assert_eq!(renamed("kept", "kept", kept.clone()), kept);
+        assert_eq!(renamed("", "kept", kept.clone()), None);
+        assert_eq!(renamed(" \t ", "kept", kept.clone()), None);
+        assert_eq!(renamed("", "", None), None);
+        assert_eq!(renamed("code ", "code", None), Some("code".into()));
+    }
+
+    #[test]
+    fn escape_leaves_the_name_as_it_was() {
+        let mut tabs = Tabs::new(None);
+        let active = at(Path::new(r"C:\work\code"));
+        assert!(!tabs.rename_cancel(), "nothing is being edited");
+
+        tabs.rename_start(&active);
+        type_in(&mut tabs, "-wip");
+        assert_eq!(row(&mut tabs, &active, 0).0, "code-wip");
+        assert!(tabs.rename_cancel());
+        assert_eq!(tabs.renaming(), None);
+        assert_eq!(row(&mut tabs, &active, 0).0, "code");
+        assert!(!tabs.rename_key(&Key::Char('x')), "the edit is over");
+        assert!(!tabs.rename_confirm());
+
+        rename(&mut tabs, &active, "build");
+        tabs.rename_start(&active);
+        type_in(&mut tabs, "-wip");
+        assert!(tabs.rename_cancel());
+        assert_eq!(row(&mut tabs, &active, 0).0, "build");
+    }
+
+    #[test]
+    fn the_row_being_renamed_shows_what_is_typed_and_where_the_cursor_is() {
+        let (mut tabs, active, _) = strip_of(&["a", "b", "c"]);
+        tabs.rename_start(&active);
+        {
+            let items = tabs.items(&active);
+            assert_eq!(items[2].title, "c", "the edit starts from the name");
+            assert_eq!(items[2].cursor, Some(1), "with the cursor after it");
+            assert!(items[2].active);
+            assert_eq!((items[0].cursor, items[1].cursor), (None, None));
+        }
+
+        type_in(&mut tabs, "\u{f1}d");
+        assert!(tabs.rename_key(&Key::Left));
+        assert!(tabs.rename_key(&Key::Left));
+        assert!(tabs.rename_key(&Key::Backspace));
+        assert!(!tabs.rename_key(&Key::Enter), "Enter is the caller's");
+        {
+            let items = tabs.items(&active);
+            assert_eq!((items[2].title, items[2].cursor), ("\u{f1}d", Some(0)));
+            assert_eq!(items[0].title, "a");
+        }
+        let shown = tabs.active();
+        assert_eq!(
+            tabs.title(&active, shown),
+            "c",
+            "nothing is renamed before it is confirmed"
+        );
+
+        assert_eq!(tabs.renaming(), Some(2));
+        assert!(tabs.move_up());
+        assert_eq!(tabs.renaming(), Some(1), "the edit moves with its tab");
+        assert_eq!(tabs.items(&active)[1].cursor, Some(0));
+        assert!(tabs.rename_confirm());
+        assert_eq!(titles(&mut tabs, &active), ["a", "\u{f1}d", "b"]);
+    }
+
+    #[test]
+    fn leaving_the_tab_confirms_the_name_being_typed() {
+        type Leave = fn(&mut Tabs, &mut Panes, &[TabId]) -> bool;
+        let ways: [(&str, Leave); 5] = [
+            ("a click on another tab", |t, a, ids| t.activate(a, ids[0])),
+            ("the next tab", |t, a, _| t.select_next(a)),
+            ("the previous tab", |t, a, _| t.select_previous(a)),
+            ("a tab by number", |t, a, _| t.go_to(a, 1)),
+            ("a new tab", |t, a, _| {
+                t.add(a, tagged("d"));
+                true
+            }),
+        ];
+        for (what, leave) in ways {
+            let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
+            tabs.rename_start(&active);
+            type_in(&mut tabs, "!");
+            assert!(leave(&mut tabs, &mut active, &ids), "{what}");
+            assert_eq!(tabs.renaming(), None, "{what}");
+            assert_eq!(titles(&mut tabs, &active)[..3], ["a", "b", "c!"], "{what}");
+            assert!(!tabs.rename_key(&Key::Char('x')), "{what}");
+        }
+
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
+        tabs.rename_start(&active);
+        type_in(&mut tabs, "!");
+        assert!(!tabs.activate(&mut active, ids[2]), "already on screen");
+        assert!(!tabs.activate(&mut active, 99), "no such tab");
+        assert_eq!(tabs.renaming(), Some(2), "going nowhere ends nothing");
+        assert!(tabs.rename_key(&Key::Char('?')));
+        assert_eq!(tabs.items(&active)[2].title, "c!?");
+
+        tabs.rename_start(&active);
+        assert_eq!(
+            titles(&mut tabs, &active),
+            ["a", "b", "c!?"],
+            "starting again confirms what was there"
+        );
+    }
+
+    #[test]
+    fn closing_the_tab_being_renamed_drops_the_edit() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
+        tabs.rename_start(&active);
+        type_in(&mut tabs, "!");
+        assert!(tabs.close(&mut active, ids[2]));
+        assert_eq!(tabs.renaming(), None);
+        assert!(
+            !tabs.rename_key(&Key::Char('x')),
+            "keys are the shell's again"
+        );
+        assert!(!tabs.rename_confirm());
+        assert_eq!(titles(&mut tabs, &active), ["a", "b"]);
+
+        tabs.rename_start(&active);
+        type_in(&mut tabs, "!");
+        assert!(tabs.close(&mut active, ids[0]), "a hidden tab");
+        assert_eq!(tabs.renaming(), Some(0), "another tab closing ends nothing");
+        assert!(tabs.rename_confirm());
+        assert_eq!(titles(&mut tabs, &active), ["b!"]);
     }
 
     #[test]
