@@ -8,6 +8,7 @@ mod config_file;
 mod overlay;
 mod palette;
 mod panes;
+mod process;
 mod prompt;
 
 use std::collections::HashMap;
