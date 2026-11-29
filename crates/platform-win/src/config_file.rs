@@ -32,7 +32,12 @@ pub struct Loaded {
 pub struct State {
     pub theme: Option<String>,
     pub prompt_style: Option<config::ChipStyle>,
+    pub sidebar_width: Option<u32>,
+    pub sidebar_collapsed: Option<bool>,
 }
+
+const SIDEBAR_WIDTH_KEY: &str = "sidebar-width";
+const SIDEBAR_COLLAPSED_KEY: &str = "sidebar-collapsed";
 
 impl State {
     fn body(&self) -> String {
@@ -45,7 +50,37 @@ impl State {
         if let Some(style) = self.prompt_style {
             text.push_str(&format!("prompt-style={}\n", style.name()));
         }
+        if let Some(width) = self.sidebar_width {
+            text.push_str(&format!("{SIDEBAR_WIDTH_KEY}={width}\n"));
+        }
+        if let Some(collapsed) = self.sidebar_collapsed {
+            let value = if collapsed { "yes" } else { "no" };
+            text.push_str(&format!("{SIDEBAR_COLLAPSED_KEY}={value}\n"));
+        }
         text
+    }
+
+    /// The sidebar keys do not go through `config::parse`: there foothy.ini
+    /// could set them too, and a drag would stop surviving a restart.
+    fn parse(text: &str) -> (Self, Partial, Vec<config::Problem>) {
+        let (partial, problems) = parse(text);
+        let mut state = Self {
+            theme: partial.settings.theme.clone(),
+            prompt_style: partial.settings.prompt_style,
+            ..Default::default()
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match (key.trim(), value.trim()) {
+                (SIDEBAR_WIDTH_KEY, value) => state.sidebar_width = value.parse().ok(),
+                (SIDEBAR_COLLAPSED_KEY, "yes") => state.sidebar_collapsed = Some(true),
+                (SIDEBAR_COLLAPSED_KEY, "no") => state.sidebar_collapsed = Some(false),
+                _ => {}
+            }
+        }
+        (state, partial, problems)
     }
 }
 
@@ -53,6 +88,8 @@ impl State {
 pub enum Field {
     Theme,
     PromptStyle,
+    SidebarWidth,
+    SidebarCollapsed,
 }
 
 /// What would survive a restart and defeat a pick written to state.ini.
@@ -186,28 +223,21 @@ pub fn load(
     env: impl Fn(&str) -> Option<String>,
 ) -> Loaded {
     let mut problems = Vec::new();
-    let layer = |name: &str, problems: &mut Vec<String>| match read(name) {
-        Some(text) => {
-            let (partial, found) = parse(&text);
-            for p in found {
-                problems.push(format!("{name}:{}: {}", p.line, p.message));
-            }
-            partial
+    let mut report = |name: &str, found: Vec<config::Problem>| {
+        for p in found {
+            problems.push(format!("{name}:{}: {}", p.line, p.message));
         }
-        None => Partial::default(),
     };
 
-    let own = layer(STATE_FILE, &mut problems);
-    let user = layer(USER_FILE, &mut problems);
+    let (state, own, found) = State::parse(&read(STATE_FILE).unwrap_or_default());
+    report(STATE_FILE, found);
+    let (user, found) = parse(&read(USER_FILE).unwrap_or_default());
+    report(USER_FILE, found);
     let pins = Pins {
         theme_file: user.settings.theme.is_some(),
         style_file: user.settings.prompt_style.is_some(),
         env_fg: hex(&env, "FOOTWIN_FG").is_some(),
         env_bg: hex(&env, "FOOTWIN_BG").is_some(),
-    };
-    let state = State {
-        theme: own.settings.theme.clone(),
-        prompt_style: own.settings.prompt_style,
     };
     let files = merge(own, user);
 
@@ -287,6 +317,8 @@ pub fn save_state_in(dir: &std::path::Path, state: &State, field: Field) -> std:
     match field {
         Field::Theme => merged.theme = state.theme.clone(),
         Field::PromptStyle => merged.prompt_style = state.prompt_style,
+        Field::SidebarWidth => merged.sidebar_width = state.sidebar_width,
+        Field::SidebarCollapsed => merged.sidebar_collapsed = state.sidebar_collapsed,
     }
     write_replacing(dir, STATE_FILE, &merged.body())
 }
@@ -299,11 +331,7 @@ fn read_state_in(dir: &std::path::Path) -> std::io::Result<State> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
         Err(e) => return Err(e),
     };
-    let (partial, _) = parse(&text);
-    Ok(State {
-        theme: partial.settings.theme,
-        prompt_style: partial.settings.prompt_style,
-    })
+    Ok(State::parse(&text).0)
 }
 
 pub fn chip_file() -> String {
@@ -691,6 +719,7 @@ mod tests {
             &State {
                 theme: Some(candidate.to_string()),
                 prompt_style: None,
+                ..Default::default()
             },
             Field::Theme,
         )
@@ -767,6 +796,7 @@ mod tests {
             &State {
                 theme: Some("nord".to_string()),
                 prompt_style: None,
+                ..Default::default()
             },
             Field::Theme,
         )
@@ -810,6 +840,7 @@ mod tests {
             &State {
                 theme: Some("nord".to_string()),
                 prompt_style: None,
+                ..Default::default()
             },
             Field::Theme,
         );
@@ -879,6 +910,7 @@ mod tests {
             State {
                 theme: Some("nord".to_string()),
                 prompt_style: None,
+                ..Default::default()
             }
         );
         assert_eq!(out.config.prompt_style, config::ChipStyle::Inverse);
@@ -893,6 +925,7 @@ mod tests {
             let written = State {
                 theme: Some("nord".to_string()),
                 prompt_style: Some(style),
+                ..Default::default()
             };
             save_state_in(&dir, &written, Field::Theme).unwrap();
             save_state_in(&dir, &written, Field::PromptStyle).unwrap();
@@ -957,6 +990,7 @@ mod tests {
         let stale = State {
             theme: Some("ferra".to_string()),
             prompt_style: Some(config::ChipStyle::Inverse),
+            ..Default::default()
         };
         save_state_in(&dir, &stale, Field::PromptStyle).unwrap();
         let text = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
@@ -969,8 +1003,128 @@ mod tests {
             State {
                 theme: Some("nord".to_string()),
                 prompt_style: Some(config::ChipStyle::Inverse),
+                ..Default::default()
             }
         );
+    }
+
+    /// Writes `before` as state.ini, saves one field over it, and returns what
+    /// a restart would load together with the text on disk.
+    fn saved_over(tag: &str, before: &str, state: &State, field: Field) -> (State, String) {
+        let dir = std::env::temp_dir().join(format!("foothy-test-sidebar-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(STATE_FILE), before).unwrap();
+        save_state_in(&dir, state, field).unwrap();
+        let text = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let on_disk = text.clone();
+        let read = move |name: &str| (name == STATE_FILE).then(|| on_disk.clone());
+        let out = load(read, none, none);
+        assert!(out.problems.is_empty(), "{:?}", out.problems);
+        (out.state, text)
+    }
+
+    #[test]
+    fn the_sidebar_width_and_its_collapsed_state_survive_a_restart() {
+        for collapsed in [true, false] {
+            let wanted = State {
+                sidebar_width: Some(288),
+                sidebar_collapsed: Some(collapsed),
+                ..Default::default()
+            };
+            let (first, text) = saved_over("round-trip", "", &wanted, Field::SidebarWidth);
+            assert_eq!(
+                first,
+                State {
+                    sidebar_width: Some(288),
+                    ..Default::default()
+                },
+                "saving the width must write the width and nothing else"
+            );
+            let (both, _) = saved_over("round-trip", &text, &wanted, Field::SidebarCollapsed);
+            assert_eq!(both, wanted, "collapsed={collapsed}");
+        }
+    }
+
+    #[test]
+    fn each_saved_field_leaves_the_other_three_as_the_file_had_them() {
+        let before = "theme=nord\nprompt-style=inverse\nsidebar-width=300\nsidebar-collapsed=yes\n";
+        let on_file = State {
+            theme: Some("nord".to_string()),
+            prompt_style: Some(config::ChipStyle::Inverse),
+            sidebar_width: Some(300),
+            sidebar_collapsed: Some(true),
+        };
+        let stale = State {
+            theme: Some("ferra".to_string()),
+            prompt_style: None,
+            sidebar_width: Some(200),
+            sidebar_collapsed: Some(false),
+        };
+
+        let (got, _) = saved_over("fields-width", before, &stale, Field::SidebarWidth);
+        assert_eq!(
+            got,
+            State {
+                sidebar_width: Some(200),
+                ..on_file.clone()
+            }
+        );
+        let (got, _) = saved_over("fields-collapsed", before, &stale, Field::SidebarCollapsed);
+        assert_eq!(
+            got,
+            State {
+                sidebar_collapsed: Some(false),
+                ..on_file.clone()
+            }
+        );
+        let (got, _) = saved_over("fields-theme", before, &stale, Field::Theme);
+        assert_eq!(
+            got,
+            State {
+                theme: Some("ferra".to_string()),
+                ..on_file.clone()
+            }
+        );
+        let (got, _) = saved_over("fields-style", before, &stale, Field::PromptStyle);
+        assert_eq!(
+            got,
+            State {
+                prompt_style: None,
+                ..on_file
+            }
+        );
+    }
+
+    #[test]
+    fn the_sidebar_keys_are_read_from_state_ini_and_never_from_the_users_file() {
+        let text = "sidebar-width=300\nsidebar-collapsed=yes\n";
+        let ours = load(only(STATE_FILE, text), none, none);
+        assert_eq!(ours.state.sidebar_width, Some(300));
+        assert_eq!(ours.state.sidebar_collapsed, Some(true));
+        assert!(ours.problems.is_empty(), "{:?}", ours.problems);
+
+        let theirs = load(only(USER_FILE, text), none, none);
+        assert_eq!(theirs.state.sidebar_width, None);
+        assert_eq!(theirs.state.sidebar_collapsed, None);
+    }
+
+    #[test]
+    fn a_sidebar_value_that_does_not_parse_is_dropped() {
+        let state = |text: &'static str| load(only(STATE_FILE, text), none, none).state;
+        let spaced = state(" sidebar-width = 250 \n sidebar-collapsed = no \n");
+        assert_eq!(spaced.sidebar_width, Some(250));
+        assert_eq!(spaced.sidebar_collapsed, Some(false));
+
+        let junk = state("sidebar-width=wide\nsidebar-collapsed=maybe\n");
+        assert_eq!(junk.sidebar_width, None);
+        assert_eq!(junk.sidebar_collapsed, None);
+
+        let commented = state("# sidebar-width=300\n# sidebar-collapsed=yes\n");
+        assert_eq!(commented.sidebar_width, None);
+        assert_eq!(commented.sidebar_collapsed, None);
     }
 
     /// The box clips a long line, and the tail is the part that matters.
