@@ -10,19 +10,24 @@ mod palette;
 mod panes;
 mod process;
 mod prompt;
+mod sidebar;
+mod tabs;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use input::paste::{self, Risk};
 use input::{Key, Mods};
+use layout::tabs::{Geometry, Hit, Metrics, Sidebar, TabId};
 use layout::{Direction, Divider, DividerId, DropZone, Orientation, PaneId, Rect};
-use panes::{DIVIDER_DRAW, Panes};
+use panes::{DIVIDER_DRAW, DIVIDER_HIT, Panes};
 use render::{CursorLook, Renderer};
-use vt_core::{CursorShape, Scroll, SelectionType, Side, TermEvent, TermSize};
+use tabs::Tabs;
+use vt_core::{CursorShape, Scroll, SelectionType, Side, TermSize};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -32,9 +37,6 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 const FONT_PATH: &str = r"C:\Windows\Fonts\CascadiaMono.ttf";
 const LINES_PER_NOTCH: i32 = 3;
-/// ConPTY leaves bytes in flight past the child's exit, so reading has to go on
-/// for a while or the last output is lost.
-const TAIL_GRACE: Duration = Duration::from_millis(60);
 
 const HEADER_FOCUSED: u32 = 0x0027_4a5c;
 const HEADER_IDLE: u32 = 0x001a_2f38;
@@ -112,6 +114,18 @@ fn ctrl_c_action(shift: bool, has_selection: bool) -> CtrlC {
         (true, _) => CtrlC::Copy,
         (false, true) => CtrlC::CopyOrInterrupt,
         (false, false) => CtrlC::Interrupt,
+    }
+}
+
+/// state.ini is a text file anyone can edit: the width is clamped on the way in.
+fn sidebar_from(state: &config_file::State) -> Sidebar {
+    Sidebar {
+        width: state
+            .sidebar_width
+            .map_or(layout::tabs::DEFAULT_WIDTH, |w| {
+                layout::tabs::clamp_width(w as f32)
+            }),
+        collapsed: state.sidebar_collapsed.unwrap_or(false),
     }
 }
 
@@ -282,7 +296,14 @@ struct App {
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     _context: Option<softbuffer::Context<Rc<Window>>>,
     renderer: Renderer,
+    /// The tab on screen. Every other tab's panes wait inside `tabs`.
     panes: Panes,
+    tabs: Tabs,
+    sidebar: Sidebar,
+    side: Geometry,
+    side_hover: Hit,
+    side_glyphs: sidebar::Glyphs,
+    home: Option<PathBuf>,
     mods: Mods,
     size: TermSize,
     dirty: bool,
@@ -334,6 +355,15 @@ struct Opened {
     shown: Option<(palette::Mode, usize)>,
 }
 
+fn side_metrics(renderer: &Renderer) -> Metrics {
+    let (cell_w, cell_h) = renderer.cell_size();
+    Metrics {
+        cell_w: cell_w as f32,
+        cell_h: cell_h as f32,
+        edge_hit: DIVIDER_HIT,
+    }
+}
+
 /// A file that exists is not a font, so both the read and the parse fall back.
 fn build_renderer(font: Option<&str>, px: f32, palette: &[u32; 256]) -> anyhow::Result<Renderer> {
     if let Some(path) = font {
@@ -374,8 +404,19 @@ impl App {
         let close_glyph = pick(&CLOSE_GLYPHS, 'x');
         let focus_glyph = pick(&FOCUS_GLYPHS, '|');
 
+        let side_glyphs =
+            sidebar::Glyphs::pick(|c| renderer.has_glyph(c), close_glyph, focus_glyph);
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let start = std::env::current_dir().ok();
+        let shown = start.clone().or_else(|| home.clone()).unwrap_or_default();
+        let tabs = Tabs::new(&shown, home.as_deref());
+        let sidebar = sidebar_from(&state);
+        let nowhere = Rect::new(0.0, 0.0, 0.0, 0.0);
+        let side = layout::tabs::geometry(nowhere, sidebar, 1, 0, side_metrics(&renderer));
+
         let mut panes = Panes::new(header_h, cell_w);
         panes.set_prompt(prompt_command(&cfg, &renderer));
+        panes.set_cwd(start);
         if let Some(e) = chip_values(&cfg, &renderer).and_then(|t| config_file::save_chip(&t).err())
         {
             log_chip_failure(&e);
@@ -387,6 +428,12 @@ impl App {
             _context: None,
             renderer,
             panes,
+            tabs,
+            sidebar,
+            side,
+            side_hover: Hit::Content,
+            side_glyphs,
+            home,
             mods: Mods::default(),
             size: TermSize::new(100, 30),
             dirty: true,
@@ -437,9 +484,18 @@ impl App {
             .unwrap_or((0, 0))
     }
 
-    fn content(&self) -> Rect {
+    fn window_rect(&self) -> Rect {
         let (w, h) = self.window_px();
         Rect::new(0.0, 0.0, w as f32, h as f32)
+    }
+
+    fn content(&self) -> Rect {
+        layout::tabs::content(self.window_rect(), self.sidebar)
+    }
+
+    fn lone_pane_size(&self) -> TermSize {
+        let (_, area) = self.panes.chrome(self.content(), false);
+        self.renderer.grid_size(area.w, area.h)
     }
 
     fn show_headers(&self) -> bool {
@@ -455,97 +511,113 @@ impl App {
     }
 
     fn pump(&mut self) {
-        let ids: Vec<PaneId> = self.panes.panes.keys().copied().collect();
-        let mut finished = Vec::new();
-        let mut pending = false;
-
-        for id in ids {
-            let Some(pane) = self.panes.panes.get_mut(&id) else {
-                continue;
-            };
-            let Some(pty) = pane.pty.as_mut() else {
-                continue;
-            };
-            let read = pty.drain(10);
-            let exited = pty.child_exited().is_some();
-            pending |= read.more;
-
-            if !read.bytes.is_empty() {
-                pane.term.feed(&read.bytes);
-                self.dirty = true;
-                let replies = pane.term.take_pty_replies();
-                if !replies.is_empty() {
-                    let _ = pty.write(&replies);
-                }
-                for event in pane.term.drain_events() {
-                    if let TermEvent::Title(t) = event {
-                        pane.title = t;
-                    }
-                }
-            }
-            if read.eof || exited {
-                finished.push(id);
-            }
-        }
-
-        for id in finished {
-            self.end_pane(id);
+        let pumped = self.tabs.pump(&mut self.panes, Instant::now());
+        // A hidden tab repaints once, to show its dot, and never again for the
+        // output that follows.
+        if pumped.visible || pumped.flagged {
+            self.dirty = true;
         }
         self.reap_ending();
 
         // Work is capped per turn, so the leftovers have to be claimed here: the
         // waker only fires for new bytes.
-        if pending {
+        if pumped.more {
             let _ = self.proxy.send_event(());
         }
     }
 
-    /// The tail is collected over the following turns, never by sleeping here:
-    /// this runs on the UI thread.
     fn end_pane(&mut self, id: PaneId) {
-        if let Some(pane) = self.panes.panes.get_mut(&id)
-            && pane.ending.is_none()
-        {
-            pane.ending = Some(Instant::now() + TAIL_GRACE);
-        }
+        self.panes.end(id, Instant::now());
     }
 
     fn reap_ending(&mut self) {
-        let now = Instant::now();
-        let done: Vec<PaneId> = self
-            .panes
-            .panes
-            .iter()
-            .filter(|(_, p)| p.ending.is_some_and(|deadline| now >= deadline))
-            .map(|(id, _)| *id)
-            .collect();
-
-        let reaped = !done.is_empty();
-        for id in done {
-            if let Some(pane) = self.panes.panes.get_mut(&id) {
-                pane.pty = None;
-            }
-            let area = self.content();
-            if !self.panes.close(id, area) {
-                self.panes.panes.remove(&id);
-            } else {
-                self.relayout();
-            }
+        let area = self.content();
+        let reaped = self.tabs.reap(&mut self.panes, Instant::now(), area);
+        if !reaped.any {
+            return;
+        }
+        if reaped.switched {
+            self.forget_pane_state();
+            self.restart_blink();
+        }
+        if !self.panes.is_empty() {
+            self.relayout();
         }
         // about_to_wait reaches here and schedules no frame of its own: without
         // this the closed pane stays painted until the next input.
-        if reaped {
-            self.redraw_soon();
-        }
+        self.redraw_soon();
     }
 
     fn ending_deadline(&self) -> Option<Instant> {
-        self.panes.panes.values().filter_map(|p| p.ending).min()
+        self.tabs.ending_deadline(&self.panes)
+    }
+
+    /// Pane ids are per tab: anything keyed by one would point at a stranger
+    /// once another tab is on screen.
+    fn forget_pane_state(&mut self) {
+        self.dragging = None;
+        self.moving = None;
+        self.preview = None;
+        self.selecting = false;
+        self.hover_close = None;
+        self.last_click = None;
+        self.click_streak = 0;
+    }
+
+    fn tab_changed(&mut self) {
+        self.forget_pane_state();
+        self.relayout();
+        self.restart_blink();
+        self.redraw_soon();
+    }
+
+    fn new_tab(&mut self) {
+        let (dir, note) = tabs::new_tab_dir(
+            self.cfg.working_directory.as_deref(),
+            self.home.as_deref(),
+            |p| p.is_dir(),
+        );
+        if let Some(note) = note {
+            eprintln!("foothy: {note}");
+        }
+        let shown = dir.clone().unwrap_or_default();
+        let mut fresh = self.panes.sibling(dir);
+        fresh.open(0, self.lone_pane_size(), Some(self.waker()));
+        self.tabs
+            .add(&mut self.panes, fresh, &shown, self.home.as_deref());
+        self.tab_changed();
+    }
+
+    /// The process walk runs here, when the user asks, and never on a timer.
+    fn close_tab(&mut self, id: TabId, event_loop: &ActiveEventLoop) {
+        let shells = self.tabs.shell_pids(&self.panes, id);
+        if !process::children_of(&shells).is_empty() {
+            let question = tabs::close_message(self.tabs.title(id));
+            if !chrome::confirm(self.hwnd as _, "Close tab", &question) {
+                return;
+            }
+        }
+        if !self.tabs.close(&mut self.panes, id) {
+            event_loop.exit();
+            return;
+        }
+        self.tab_changed();
     }
 
     fn relayout(&mut self) {
+        self.side = layout::tabs::geometry(
+            self.window_rect(),
+            self.sidebar,
+            self.tabs.len(),
+            self.tabs.active_index(),
+            side_metrics(&self.renderer),
+        );
         let area = self.content();
         if area.w <= 0.0 || area.h <= 0.0 {
+            // A window no wider than the sidebar shows no pane: rectangles kept
+            // from before would still take clicks.
+            self.rects.clear();
+            self.dividers.clear();
             return;
         }
         let show = self.show_headers();
@@ -620,7 +692,7 @@ impl App {
 
     fn close_focused(&mut self, event_loop: &ActiveEventLoop) {
         if self.panes.len() <= 1 {
-            event_loop.exit();
+            self.close_tab(self.tabs.active(), event_loop);
             return;
         }
         self.end_pane(self.panes.focus);
@@ -1059,8 +1131,9 @@ impl App {
         if !self.renderer.set_font_size(px) {
             return;
         }
-        self.panes
-            .set_metrics(self.renderer.header_height(), self.renderer.cell_size().0);
+        let (header_h, cell_w) = (self.renderer.header_height(), self.renderer.cell_size().0);
+        self.panes.set_metrics(header_h, cell_w);
+        self.tabs.set_metrics(header_h, cell_w);
         self.relayout();
         self.redraw_soon();
     }
@@ -1254,6 +1327,16 @@ impl App {
                 .outline_area(&mut buffer, w, h, area, DROP_TINT, outline);
         }
 
+        sidebar::draw(
+            &mut self.renderer,
+            &mut buffer,
+            (w, h),
+            &self.side,
+            &self.tabs.items(),
+            self.side_hover,
+            &self.side_glyphs,
+        );
+
         if let Some(open) = self.open.as_ref()
             && let Some(list) = self.themes.as_ref()
         {
@@ -1284,7 +1367,7 @@ impl ApplicationHandler for App {
             // Physical, not logical: the cell metrics are already in pixels, so
             // scaling them again by the DPI factor oversizes the window.
             .with_inner_size(winit::dpi::PhysicalSize::new(
-                (cw * self.size.columns) as u32,
+                (cw * self.size.columns) as u32 + self.sidebar.shown_width() as u32,
                 (ch * self.size.screen_lines) as u32,
             ));
         let window = Rc::new(event_loop.create_window(attrs).expect("create window"));
@@ -1315,8 +1398,7 @@ impl ApplicationHandler for App {
         self._context = Some(context);
         self.surface = Some(surface);
 
-        let (w, h) = self.window_px();
-        self.size = self.renderer.grid_size(w, h);
+        self.size = self.lone_pane_size();
         let waker = self.waker();
         self.panes.open(0, self.size, Some(waker));
         self.relayout();
@@ -1558,7 +1640,7 @@ impl ApplicationHandler for App {
                     // The close button sits inside the header: check it first.
                     if let Some(id) = self.close_button_at(self.mouse.0, self.mouse.1) {
                         if self.panes.len() <= 1 {
-                            event_loop.exit();
+                            self.close_tab(self.tabs.active(), event_loop);
                         } else {
                             self.end_pane(id);
                             self.redraw_soon();
