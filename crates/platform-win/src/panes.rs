@@ -1,10 +1,17 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use layout::{Direction, Divider, DividerId, DropZone, PaneId, Rect, Tree};
 use portable_pty::CommandBuilder;
 use vt_core::pty::Pty;
-use vt_core::{CursorShape, TermSize, Terminal};
+use vt_core::{CursorShape, TermEvent, TermSize, Terminal};
+
+/// ConPTY leaves bytes in flight past the child's exit, so reading has to go on
+/// for a while or the last output is lost.
+pub const TAIL_GRACE: Duration = Duration::from_millis(60);
+const READS_PER_TURN: usize = 10;
 
 /// Hit target for a divider. Wider than what is drawn, because grabbing a
 /// one-pixel line with a mouse is miserable.
@@ -56,6 +63,14 @@ pub struct Panes {
     /// Base64 for `-EncodedCommand`, set once at startup so every pane opens
     /// with the same prompt.
     prompt: Option<String>,
+    cwd: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Pump {
+    pub read: bool,
+    /// The per-turn cap was hit: bytes are waiting and no waker will say so.
+    pub more: bool,
 }
 
 impl Panes {
@@ -68,11 +83,29 @@ impl Panes {
             header_h,
             cell_w,
             prompt: None,
+            cwd: None,
         }
     }
 
     pub fn set_prompt(&mut self, encoded: Option<String>) {
         self.prompt = encoded;
+    }
+
+    pub fn set_cwd(&mut self, cwd: Option<PathBuf>) {
+        self.cwd = cwd;
+    }
+
+    /// An empty set for another tab: same prompt and metrics, its own tree.
+    pub fn sibling(&self, cwd: Option<PathBuf>) -> Self {
+        Self {
+            prompt: self.prompt.clone(),
+            cwd,
+            ..Self::new(self.header_h, self.cell_w)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.panes.is_empty()
     }
 
     pub fn set_metrics(&mut self, header_h: usize, cell_w: usize) {
@@ -92,8 +125,7 @@ impl Panes {
         self.panes.get_mut(&self.focus)
     }
 
-    /// Creates the terminal and shell behind one pane.
-    pub fn open(&mut self, id: PaneId, size: TermSize, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+    fn shell(&self) -> CommandBuilder {
         let mut cmd = CommandBuilder::new("powershell.exe");
         cmd.arg("-NoLogo");
         if let Some(encoded) = self.prompt.as_deref() {
@@ -101,7 +133,23 @@ impl Panes {
             // script runs after the profile, so it is ours that wins.
             cmd.args(["-NoExit", "-EncodedCommand", encoded]);
         }
-        if let Ok(cwd) = std::env::current_dir() {
+        cmd
+    }
+
+    /// Creates the terminal and shell behind one pane.
+    pub fn open(&mut self, id: PaneId, size: TermSize, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let cmd = self.shell();
+        self.open_with(id, size, waker, cmd);
+    }
+
+    pub(crate) fn open_with(
+        &mut self,
+        id: PaneId,
+        size: TermSize,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+        mut cmd: CommandBuilder,
+    ) {
+        if let Some(cwd) = self.cwd.as_ref() {
             cmd.cwd(cwd);
         }
         let term = Terminal::with_cursor(size, CursorShape::Beam);
@@ -124,6 +172,79 @@ impl Panes {
             },
         );
         self.next_number += 1;
+    }
+
+    /// Runs for hidden tabs as well: an unanswered `ESC [ 6 n` or a full pipe
+    /// blocks the child whether or not anyone is looking at it.
+    pub fn pump(&mut self, now: Instant) -> Pump {
+        let mut out = Pump::default();
+        for pane in self.panes.values_mut() {
+            let Some(pty) = pane.pty.as_mut() else {
+                continue;
+            };
+            let read = pty.drain(READS_PER_TURN);
+            let exited = pty.child_exited().is_some();
+            out.more |= read.more;
+
+            if !read.bytes.is_empty() {
+                out.read = true;
+                pane.term.feed(&read.bytes);
+                let replies = pane.term.take_pty_replies();
+                if !replies.is_empty() {
+                    let _ = pty.write(&replies);
+                }
+                for event in pane.term.drain_events() {
+                    if let TermEvent::Title(t) = event {
+                        pane.title = t;
+                    }
+                }
+            }
+            if (read.eof || exited) && pane.ending.is_none() {
+                pane.ending = Some(now + TAIL_GRACE);
+            }
+        }
+        out
+    }
+
+    /// The tail is collected over the following turns, never by sleeping here:
+    /// this runs on the UI thread.
+    pub fn end(&mut self, id: PaneId, now: Instant) {
+        if let Some(pane) = self.panes.get_mut(&id)
+            && pane.ending.is_none()
+        {
+            pane.ending = Some(now + TAIL_GRACE);
+        }
+    }
+
+    /// Drops every pane whose grace period is over. The last one leaves the
+    /// map but stays in the tree, which cannot be empty.
+    pub fn reap(&mut self, now: Instant, area: Rect) -> bool {
+        let done: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, p)| p.ending.is_some_and(|deadline| now >= deadline))
+            .map(|(id, _)| *id)
+            .collect();
+
+        for id in &done {
+            if !self.close(*id, area) {
+                self.panes.remove(id);
+            }
+        }
+        !done.is_empty()
+    }
+
+    pub fn ending_deadline(&self) -> Option<Instant> {
+        self.panes.values().filter_map(|p| p.ending).min()
+    }
+
+    pub fn shell_pids(&self) -> Vec<u32> {
+        self.panes
+            .values()
+            .filter_map(|p| p.pty.as_ref())
+            .filter(|pty| pty.child_exited().is_none())
+            .filter_map(Pty::process_id)
+            .collect()
     }
 
     /// Splits the focused pane towards `zone` and focuses the new one.
@@ -434,6 +555,260 @@ mod tests {
         let (header, term) = p.chrome(rect, false);
         assert_eq!(header.h, 0);
         assert_eq!(term.y, rect.y as usize);
+    }
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    fn cmd(args: &[&str]) -> CommandBuilder {
+        let mut c = CommandBuilder::new("cmd.exe");
+        c.args(args);
+        c
+    }
+
+    fn bare(number: usize) -> Pane {
+        Pane {
+            term: Terminal::with_cursor(TermSize::new(20, 5), CursorShape::Beam),
+            pty: None,
+            ending: None,
+            number,
+            title: String::new(),
+        }
+    }
+
+    fn screen(p: &Panes, id: PaneId) -> String {
+        p.panes[&id].term.screen_text()
+    }
+
+    /// Pumps until `done`, and says whether any pump reported bytes.
+    fn pump_until(p: &mut Panes, what: &str, done: impl Fn(&Panes) -> bool) -> bool {
+        let start = Instant::now();
+        let mut read = false;
+        while !done(p) {
+            assert!(
+                start.elapsed() < WAIT,
+                "timed out waiting for {what}; pane 0 shows: {:?}",
+                p.panes.get(&0).map(|pane| pane.term.screen_text())
+            );
+            read |= p.pump(Instant::now()).read;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        read
+    }
+
+    #[test]
+    fn a_sibling_shares_the_prompt_and_the_metrics_and_nothing_else() {
+        let mut first = Panes::new(19, 10);
+        first.set_prompt(Some("ZW5jb2RlZA==".to_string()));
+        first.set_cwd(Some(PathBuf::from(r"C:\one")));
+        first.panes.insert(0, bare(1));
+        first.next_number = 2;
+
+        let second = first.sibling(Some(PathBuf::from(r"C:\two")));
+        assert_eq!(second.cwd, Some(PathBuf::from(r"C:\two")));
+        assert_eq!(first.cwd, Some(PathBuf::from(r"C:\one")));
+        assert_eq!((second.header_h, second.cell_w), (19, 10));
+        assert!(second.is_empty(), "a new tab starts with no panes");
+        assert!(!first.is_empty());
+        assert_eq!(second.next_number, 1, "panes are numbered per tab");
+
+        let argv = second.shell().get_argv().clone();
+        assert_eq!(&argv, first.shell().get_argv());
+        assert!(
+            argv.iter().any(|a| a == "ZW5jb2RlZA=="),
+            "the prompt script was lost: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn a_pane_starts_in_the_directory_of_its_tab() {
+        let dir = std::env::temp_dir().join(format!("foothy-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wanted = dir.display().to_string().to_lowercase();
+
+        let mut p = Panes::new(19, 10);
+        p.set_cwd(Some(dir.clone()));
+        p.open_with(0, TermSize::new(200, 10), None, cmd(&["/D", "/C", "cd"]));
+        pump_until(&mut p, "the directory to be printed", |p| {
+            screen(p, 0).to_lowercase().contains(&wanted)
+        });
+        drop(p);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn pump_feeds_the_grid_and_marks_a_pane_whose_shell_exited() {
+        let mut p = Panes::new(19, 10);
+        p.open_with(
+            0,
+            TermSize::new(80, 10),
+            None,
+            cmd(&["/D", "/C", "echo marker-7391"]),
+        );
+        assert_eq!(p.ending_deadline(), None);
+
+        let noticed = Instant::now();
+        let mut read = false;
+        while !screen(&p, 0).contains("marker-7391") || p.ending_deadline().is_none() {
+            assert!(
+                noticed.elapsed() < WAIT,
+                "no output or no exit; the pane shows {:?}, ending {:?}",
+                screen(&p, 0),
+                p.ending_deadline()
+            );
+            read |= p.pump(noticed).read;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(read, "the grid changed but pump reported nothing read");
+        assert_eq!(
+            p.ending_deadline(),
+            Some(noticed + TAIL_GRACE),
+            "the tail gets no grace"
+        );
+
+        p.pump(noticed + WAIT);
+        assert_eq!(
+            p.ending_deadline(),
+            Some(noticed + TAIL_GRACE),
+            "a later pump must not push the deadline back"
+        );
+    }
+
+    #[test]
+    fn pump_reports_nothing_read_once_the_shell_is_quiet() {
+        let mut p = Panes::new(19, 10);
+        p.open_with(0, TermSize::new(80, 10), None, cmd(&["/D", "/K"]));
+        pump_until(&mut p, "the prompt", |p| screen(p, 0).contains('>'));
+
+        let start = Instant::now();
+        let mut quiet = 0;
+        while quiet < 20 {
+            assert!(start.elapsed() < WAIT, "pump never stops reporting bytes");
+            quiet = if p.pump(Instant::now()).read {
+                0
+            } else {
+                quiet + 1
+            };
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(p.ending_deadline(), None, "a live shell is not ending");
+    }
+
+    #[test]
+    fn the_title_a_shell_sets_reaches_its_pane() {
+        let mut p = Panes::new(19, 10);
+        p.open_with(
+            0,
+            TermSize::new(80, 10),
+            None,
+            cmd(&["/D", "/K", "title foothy-title-5127"]),
+        );
+        pump_until(&mut p, "the title", |p| {
+            p.panes[&0].title.contains("foothy-title-5127")
+        });
+    }
+
+    #[test]
+    fn end_starts_the_grace_period_once() {
+        let mut p = Panes::new(19, 10);
+        p.panes.insert(0, bare(1));
+
+        let now = Instant::now();
+        p.end(0, now);
+        assert_eq!(p.ending_deadline(), Some(now + TAIL_GRACE));
+
+        p.end(0, now + WAIT);
+        assert_eq!(p.ending_deadline(), Some(now + TAIL_GRACE));
+
+        p.end(7, now);
+        assert_eq!(p.len(), 1);
+    }
+
+    #[test]
+    fn the_deadline_is_the_earliest_one() {
+        let now = Instant::now();
+        let mut p = Panes::new(19, 10);
+        assert_eq!(p.ending_deadline(), None);
+        for (id, ending) in [(0, Some(now + WAIT)), (1, None), (2, Some(now))] {
+            let mut pane = bare(id as usize + 1);
+            pane.ending = ending;
+            p.panes.insert(id, pane);
+        }
+        assert_eq!(p.ending_deadline(), Some(now));
+    }
+
+    #[test]
+    fn reap_closes_only_the_panes_whose_grace_period_is_over() {
+        let now = Instant::now();
+        let mut p = split_panes(Orientation::Horizontal);
+        p.panes.insert(0, bare(1));
+        p.panes.insert(1, bare(2));
+        p.focus = 1;
+
+        assert!(!p.reap(now, AREA), "nothing is ending");
+        assert_eq!(p.len(), 2);
+
+        p.panes.get_mut(&1).unwrap().ending = Some(now + TAIL_GRACE);
+        assert!(!p.reap(now, AREA), "still inside its grace period");
+        assert_eq!(p.len(), 2);
+
+        assert!(p.reap(now + TAIL_GRACE, AREA), "the deadline itself counts");
+        assert_eq!(p.panes.keys().copied().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(p.tree.panes(), vec![0], "the tree kept the closed pane");
+        assert_eq!(p.focus, 0, "focus stayed on a pane that is gone");
+        assert_eq!(p.rects(AREA)[&0].w, AREA.w, "the survivor takes the room");
+    }
+
+    #[test]
+    fn reaping_the_last_pane_leaves_none() {
+        let now = Instant::now();
+        let mut p = Panes::new(19, 10);
+        p.panes.insert(0, bare(1));
+        p.panes.get_mut(&0).unwrap().ending = Some(now);
+        assert!(p.reap(now, AREA));
+        assert!(p.is_empty());
+        assert_eq!(p.ending_deadline(), None);
+    }
+
+    #[test]
+    fn shell_pids_lists_live_shells_only() {
+        let mut p = split_panes(Orientation::Horizontal);
+        p.tree.split(1, Orientation::Horizontal);
+        p.open_with(0, TermSize::new(80, 10), None, cmd(&["/D", "/K"]));
+        p.open_with(1, TermSize::new(80, 10), None, cmd(&["/D", "/C", "exit"]));
+        p.panes.insert(2, bare(3));
+        let live = p.panes[&0].pty.as_ref().unwrap().process_id().unwrap();
+        let gone = p.panes[&1].pty.as_ref().unwrap().process_id().unwrap();
+        assert_ne!(live, gone);
+
+        pump_until(&mut p, "the second shell to exit", |p| {
+            p.panes[&1].pty.as_ref().unwrap().child_exited().is_some()
+        });
+        assert_eq!(p.shell_pids(), vec![live]);
+    }
+
+    #[test]
+    fn a_shell_running_a_command_has_a_child_and_an_idle_one_has_none() {
+        let mut p = split_panes(Orientation::Horizontal);
+        p.open_with(0, TermSize::new(80, 10), None, cmd(&["/D", "/K"]));
+        p.open_with(1, TermSize::new(80, 10), None, cmd(&["/D", "/K"]));
+        pump_until(&mut p, "both prompts", |p| {
+            screen(p, 0).contains('>') && screen(p, 1).contains('>')
+        });
+        let idle = p.panes[&0].pty.as_ref().unwrap().process_id().unwrap();
+        let busy = p.panes[&1].pty.as_ref().unwrap().process_id().unwrap();
+
+        let pty = p.panes.get_mut(&1).unwrap().pty.as_mut().unwrap();
+        pty.write(b"ping -n 60 127.0.0.1 > nul\r").unwrap();
+        pump_until(&mut p, "the command to start", |_| {
+            !crate::process::children_of(&[busy]).is_empty()
+        });
+
+        assert_eq!(
+            crate::process::children_of(&[idle]),
+            Vec::<u32>::new(),
+            "an idle shell must not ask before closing"
+        );
+        assert!(!crate::process::children_of(&p.shell_pids()).is_empty());
     }
 
     #[test]
