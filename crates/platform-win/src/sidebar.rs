@@ -687,7 +687,7 @@ mod tests {
             for (x, y) in [
                 (r.x, r.y),
                 (r.x + step, r.y),
-                (r.x, bottom),
+                (r.x + step, bottom),
                 (r.x, r.y + step),
                 (far, r.y + step),
             ] {
