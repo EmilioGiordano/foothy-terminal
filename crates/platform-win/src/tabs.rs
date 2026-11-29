@@ -69,9 +69,10 @@ fn expand_tilde(text: &str, home: Option<&Path>) -> PathBuf {
 pub fn new_tab_dir(
     setting: Option<&str>,
     home: Option<&Path>,
+    current: Option<&Path>,
     is_dir: impl Fn(&Path) -> bool,
 ) -> (Option<PathBuf>, Option<String>) {
-    let fallback = home.map(Path::to_path_buf);
+    let fallback = home.or(current).map(Path::to_path_buf);
     let Some(wanted) = setting.map(str::trim).filter(|s| !s.is_empty()) else {
         return (fallback, None);
     };
@@ -827,35 +828,62 @@ mod tests {
         let none = |_: &Path| false;
         let at_home = Some(home.to_path_buf());
 
-        assert_eq!(new_tab_dir(None, Some(home), none), (at_home.clone(), None));
         assert_eq!(
-            new_tab_dir(Some("  "), Some(home), none),
+            new_tab_dir(None, Some(home), None, none),
             (at_home.clone(), None)
         );
-        assert_eq!(new_tab_dir(None, None, any), (None, None));
         assert_eq!(
-            new_tab_dir(Some(r"D:\work"), Some(home), any),
+            new_tab_dir(Some("  "), Some(home), None, none),
+            (at_home.clone(), None)
+        );
+        assert_eq!(new_tab_dir(None, None, None, any), (None, None));
+        assert_eq!(
+            new_tab_dir(Some(r"D:\work"), Some(home), None, any),
             (Some(PathBuf::from(r"D:\work")), None)
         );
         assert_eq!(
-            new_tab_dir(Some(r" D:\my work "), Some(home), any).0,
+            new_tab_dir(Some(r" D:\my work "), Some(home), None, any).0,
             Some(PathBuf::from(r"D:\my work"))
         );
-        assert_eq!(new_tab_dir(Some("~"), Some(home), any).0, at_home);
+        assert_eq!(new_tab_dir(Some("~"), Some(home), None, any).0, at_home);
         for text in [r"~\code\x", "~/code/x"] {
-            let (got, note) = new_tab_dir(Some(text), Some(home), any);
+            let (got, note) = new_tab_dir(Some(text), Some(home), None, any);
             assert_eq!(got, Some(home.join("code").join("x")), "{text}");
             assert_eq!(note, None);
         }
         assert_eq!(
-            new_tab_dir(Some("~tmp"), Some(home), any).0,
+            new_tab_dir(Some("~tmp"), Some(home), None, any).0,
             Some(PathBuf::from("~tmp")),
             "only a ~ on its own stands for home"
         );
         assert_eq!(
-            new_tab_dir(Some(r"~\code"), None, any).0,
+            new_tab_dir(Some(r"~\code"), None, None, any).0,
             Some(PathBuf::from(r"~\code")),
             "with no home there is nothing to expand to"
+        );
+    }
+
+    #[test]
+    fn with_no_home_a_new_tab_opens_where_the_app_started() {
+        let home = Path::new(r"C:\Users\ana");
+        let start = Path::new(r"D:\started\here");
+        let none = |_: &Path| false;
+        assert_eq!(
+            new_tab_dir(None, None, Some(start), none),
+            (Some(start.to_path_buf()), None)
+        );
+        assert_eq!(
+            new_tab_dir(None, Some(home), Some(start), none).0,
+            Some(home.to_path_buf()),
+            "home comes first"
+        );
+        let (got, note) = new_tab_dir(Some(r"Z:\gone"), None, Some(start), none);
+        assert_eq!(got, Some(start.to_path_buf()));
+        assert!(note.is_some());
+        assert_eq!(
+            new_tab_dir(Some(r"~\code"), None, Some(start), |_| true).0,
+            Some(PathBuf::from(r"~\code")),
+            "the start directory is not what ~ stands for"
         );
     }
 
@@ -867,7 +895,7 @@ mod tests {
             asked.borrow_mut().push(p.to_path_buf());
             p == home
         };
-        let (got, note) = new_tab_dir(Some(r"~\gone"), Some(home), only_home);
+        let (got, note) = new_tab_dir(Some(r"~\gone"), Some(home), None, only_home);
         assert_eq!(got, Some(home.to_path_buf()));
         let note = note.expect("a note for stderr");
         assert!(note.contains(r"~\gone"), "{note}");
@@ -882,10 +910,10 @@ mod tests {
         let missing = real.join("foothy-no-such-directory-8841");
         let is_dir = |p: &Path| p.is_dir();
         assert_eq!(
-            new_tab_dir(real.to_str(), Some(home), is_dir),
+            new_tab_dir(real.to_str(), Some(home), None, is_dir),
             (Some(real.clone()), None)
         );
-        let (got, note) = new_tab_dir(missing.to_str(), Some(home), is_dir);
+        let (got, note) = new_tab_dir(missing.to_str(), Some(home), None, is_dir);
         assert_eq!(got, Some(home.to_path_buf()));
         assert!(note.is_some());
     }

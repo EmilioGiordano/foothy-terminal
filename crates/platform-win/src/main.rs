@@ -633,9 +633,11 @@ impl App {
     }
 
     fn new_tab(&mut self) {
+        let current = std::env::current_dir().ok();
         let (dir, note) = tabs::new_tab_dir(
             self.cfg.working_directory.as_deref(),
             self.home.as_deref(),
+            current.as_deref(),
             |p| p.is_dir(),
         );
         if let Some(note) = note {
