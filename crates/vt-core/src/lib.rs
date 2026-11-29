@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use alacritty_terminal::Term;
@@ -9,6 +10,7 @@ use alacritty_terminal::term::Config;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::Processor;
 
+mod cwd;
 pub mod pty;
 
 pub use alacritty_terminal::event::Event as TermEvent;
@@ -70,6 +72,8 @@ pub struct Terminal {
     parser: Processor,
     events: Receiver<Event>,
     pending: Vec<Event>,
+    cwd: cwd::Scanner,
+    reported_cwd: Option<PathBuf>,
 }
 
 impl Terminal {
@@ -103,11 +107,26 @@ impl Terminal {
             parser: Processor::new(),
             events,
             pending: Vec::new(),
+            cwd: cwd::Scanner::default(),
+            reported_cwd: None,
         }
     }
 
+    // The parser drops OSC 7 (vte 0.15 `ansi.rs`, `osc_dispatch`), so the
+    // scanner has to see the bytes itself.
     pub fn feed(&mut self, bytes: &[u8]) {
+        if let Some(dir) = self.cwd.feed(bytes) {
+            self.reported_cwd = Some(dir);
+        }
         self.parser.advance(&mut self.term, bytes);
+    }
+
+    pub fn set_local_host(&mut self, host: Option<&str>) {
+        self.cwd.set_host(host);
+    }
+
+    pub fn take_cwd(&mut self) -> Option<PathBuf> {
+        self.reported_cwd.take()
     }
 
     fn pump(&mut self) {
@@ -358,6 +377,49 @@ mod tests {
         t.feed(b"\x1b[6n");
         let _ = t.drain_events();
         assert_eq!(String::from_utf8_lossy(&t.take_pty_replies()), "\x1b[1;1R");
+    }
+
+    #[test]
+    fn a_directory_report_is_taken_once_and_leaves_the_grid_alone() {
+        let mut t = term();
+        assert_eq!(t.take_cwd(), None);
+        t.feed(b"ab\x1b]7;file://localhost/C:/Users/ana/my%20code\x1b\\cd");
+        assert_eq!(t.line_text(0), "abcd");
+        assert_eq!(t.cursor(), (0, 4));
+        assert_eq!(
+            t.drain_events().len(),
+            0,
+            "the parser has nothing to say about OSC 7"
+        );
+        assert_eq!(t.take_cwd(), Some(PathBuf::from(r"C:\Users\ana\my code")));
+        assert_eq!(t.take_cwd(), None, "a report is handed over once");
+
+        t.feed(b"\r\nef\x1b]7;file:///D:/one\x07gh\x1b]7;file:///D:/two\x07");
+        assert_eq!(t.line_text(1), "efgh");
+        assert_eq!(t.take_cwd(), Some(PathBuf::from(r"D:\two")));
+    }
+
+    #[test]
+    fn a_directory_report_split_across_reads_reaches_the_terminal() {
+        let mut t = term();
+        t.feed(b"x\x1b]7;file://loc");
+        assert_eq!(t.take_cwd(), None);
+        t.feed(b"alhost/C:/wo");
+        t.feed(b"rk\x1b");
+        assert_eq!(t.take_cwd(), None);
+        t.feed(b"\\y");
+        assert_eq!(t.take_cwd(), Some(PathBuf::from(r"C:\work")));
+        assert_eq!(t.line_text(0), "xy");
+    }
+
+    #[test]
+    fn the_terminal_believes_its_own_host_once_told_its_name() {
+        let mut t = term();
+        t.feed(b"\x1b]7;file://WORKBOX/C:/x\x07");
+        assert_eq!(t.take_cwd(), None, "an unknown host is another machine");
+        t.set_local_host(Some("WORKBOX"));
+        t.feed(b"\x1b]7;file://workbox/C:/x\x07");
+        assert_eq!(t.take_cwd(), Some(PathBuf::from(r"C:\x")));
     }
 
     #[test]
