@@ -1,3 +1,4 @@
+pub mod field;
 pub mod paste;
 pub mod win32;
 
