@@ -1,0 +1,867 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use layout::Rect;
+use layout::tabs::{Strip, TabId};
+
+use crate::panes::Panes;
+use crate::sidebar::Item;
+
+pub struct Meta {
+    pub title: String,
+    pub path: String,
+    pub activity: bool,
+}
+
+impl Meta {
+    fn of(dir: &Path, home: Option<&Path>) -> Self {
+        Self {
+            title: folder_name(dir),
+            path: display_path(dir, home),
+            activity: false,
+        }
+    }
+}
+
+pub fn folder_name(dir: &Path) -> String {
+    match dir.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => dir.display().to_string(),
+    }
+}
+
+pub fn display_path(dir: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home
+        && let Ok(rest) = dir.strip_prefix(home)
+    {
+        return if rest.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~\\{}", rest.display())
+        };
+    }
+    dir.display().to_string()
+}
+
+fn expand_tilde(text: &str, home: Option<&Path>) -> PathBuf {
+    match (text.strip_prefix('~'), home) {
+        (Some(""), Some(home)) => home.to_path_buf(),
+        (Some(rest), Some(home)) if rest.starts_with(['\\', '/']) => {
+            home.join(rest.trim_start_matches(['\\', '/']))
+        }
+        _ => PathBuf::from(text),
+    }
+}
+
+pub fn new_tab_dir(
+    setting: Option<&str>,
+    home: Option<&Path>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> (Option<PathBuf>, Option<String>) {
+    let fallback = home.map(Path::to_path_buf);
+    let Some(wanted) = setting.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (fallback, None);
+    };
+    let dir = expand_tilde(wanted, home);
+    if is_dir(&dir) {
+        (Some(dir), None)
+    } else {
+        (
+            fallback,
+            Some(format!(
+                "working-directory '{wanted}' is not a directory: the tab opens in the home directory"
+            )),
+        )
+    }
+}
+
+pub fn close_message(title: &str) -> String {
+    format!("\"{title}\" still has a command running. Closing the tab ends it.\n\nClose it anyway?")
+}
+
+pub struct Pumped {
+    pub visible: bool,
+    pub flagged: bool,
+    pub more: bool,
+}
+
+pub struct Reaped {
+    pub any: bool,
+    pub switched: bool,
+}
+
+/// Every tab but the one on screen. The active tab's `Panes` lives in the
+/// caller and is swapped with an entry here on every switch.
+pub struct Tabs {
+    strip: Strip,
+    background: HashMap<TabId, Panes>,
+    meta: HashMap<TabId, Meta>,
+}
+
+impl Tabs {
+    pub fn new(dir: &Path, home: Option<&Path>) -> Self {
+        let strip = Strip::new();
+        let meta = HashMap::from([(strip.active(), Meta::of(dir, home))]);
+        Self {
+            strip,
+            background: HashMap::new(),
+            meta,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.strip.len()
+    }
+
+    pub fn active(&self) -> TabId {
+        self.strip.active()
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.strip.active_index()
+    }
+
+    pub fn id_at(&self, index: usize) -> Option<TabId> {
+        self.strip.tabs().get(index).copied()
+    }
+
+    pub fn title(&self, id: TabId) -> &str {
+        self.meta.get(&id).map_or("", |m| m.title.as_str())
+    }
+
+    pub fn items(&self) -> Vec<Item<'_>> {
+        let active = self.strip.active();
+        self.strip
+            .tabs()
+            .iter()
+            .filter_map(|id| {
+                let meta = self.meta.get(id)?;
+                Some(Item {
+                    title: &meta.title,
+                    path: &meta.path,
+                    active: *id == active,
+                    activity: meta.activity,
+                })
+            })
+            .collect()
+    }
+
+    pub fn add(
+        &mut self,
+        active: &mut Panes,
+        fresh: Panes,
+        dir: &Path,
+        home: Option<&Path>,
+    ) -> TabId {
+        let was = self.strip.active();
+        let id = self.strip.add();
+        self.meta.insert(id, Meta::of(dir, home));
+        self.background
+            .insert(was, std::mem::replace(active, fresh));
+        id
+    }
+
+    fn follow(&mut self, active: &mut Panes, was: TabId) -> bool {
+        let now = self.strip.active();
+        if now == was {
+            return false;
+        }
+        let Some(incoming) = self.background.remove(&now) else {
+            self.strip.activate(was);
+            return false;
+        };
+        self.background
+            .insert(was, std::mem::replace(active, incoming));
+        if let Some(meta) = self.meta.get_mut(&now) {
+            meta.activity = false;
+        }
+        true
+    }
+
+    pub fn activate(&mut self, active: &mut Panes, id: TabId) -> bool {
+        let was = self.strip.active();
+        self.strip.activate(id);
+        self.follow(active, was)
+    }
+
+    pub fn select_next(&mut self, active: &mut Panes) -> bool {
+        let was = self.strip.active();
+        self.strip.select_next();
+        self.follow(active, was)
+    }
+
+    pub fn select_previous(&mut self, active: &mut Panes) -> bool {
+        let was = self.strip.active();
+        self.strip.select_previous();
+        self.follow(active, was)
+    }
+
+    pub fn go_to(&mut self, active: &mut Panes, index: usize) -> bool {
+        let was = self.strip.active();
+        self.strip.go_to(index);
+        self.follow(active, was)
+    }
+
+    pub fn move_up(&mut self) -> bool {
+        self.strip.move_up()
+    }
+
+    pub fn move_down(&mut self) -> bool {
+        self.strip.move_down()
+    }
+
+    /// Returns false for the last tab, which the caller closes by exiting.
+    pub fn close(&mut self, active: &mut Panes, id: TabId) -> bool {
+        let was = self.strip.active();
+        if !self.strip.close(id) {
+            return false;
+        }
+        self.meta.remove(&id);
+        if id != was {
+            self.background.remove(&id);
+            return true;
+        }
+        let now = self.strip.active();
+        if let Some(incoming) = self.background.remove(&now) {
+            *active = incoming;
+        }
+        if let Some(meta) = self.meta.get_mut(&now) {
+            meta.activity = false;
+        }
+        true
+    }
+
+    /// Hidden tabs are drained too: a ConPTY nobody reads blocks its child.
+    pub fn pump(&mut self, active: &mut Panes, now: Instant) -> Pumped {
+        let front = active.pump(now);
+        let mut out = Pumped {
+            visible: front.read,
+            flagged: false,
+            more: front.more,
+        };
+        for (id, panes) in &mut self.background {
+            let back = panes.pump(now);
+            out.more |= back.more;
+            if back.read
+                && let Some(meta) = self.meta.get_mut(id)
+                && !meta.activity
+            {
+                meta.activity = true;
+                out.flagged = true;
+            }
+        }
+        out
+    }
+
+    pub fn reap(&mut self, active: &mut Panes, now: Instant, area: Rect) -> Reaped {
+        let front = active.reap(now, area);
+        let mut any = front;
+        let mut emptied = Vec::new();
+        for (id, panes) in &mut self.background {
+            if panes.reap(now, area) {
+                any = true;
+                if panes.is_empty() {
+                    emptied.push(*id);
+                }
+            }
+        }
+        for id in emptied {
+            self.close(active, id);
+        }
+        let switched = front && active.is_empty() && self.close(active, self.strip.active());
+        Reaped { any, switched }
+    }
+
+    pub fn ending_deadline(&self, active: &Panes) -> Option<Instant> {
+        self.background
+            .values()
+            .chain(std::iter::once(active))
+            .filter_map(Panes::ending_deadline)
+            .min()
+    }
+
+    pub fn set_metrics(&mut self, header_h: usize, cell_w: usize) {
+        for panes in self.background.values_mut() {
+            panes.set_metrics(header_h, cell_w);
+        }
+    }
+
+    pub fn shell_pids(&self, active: &Panes, id: TabId) -> Vec<u32> {
+        if id == self.strip.active() {
+            active.shell_pids()
+        } else {
+            self.background
+                .get(&id)
+                .map(Panes::shell_pids)
+                .unwrap_or_default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panes::{Pane, TAIL_GRACE};
+    use portable_pty::CommandBuilder;
+    use std::time::Duration;
+    use vt_core::{CursorShape, TermSize, Terminal};
+
+    const WAIT: Duration = Duration::from_secs(20);
+    const AREA: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 800.0,
+        h: 600.0,
+    };
+
+    fn bare(tag: &str) -> Pane {
+        Pane {
+            term: Terminal::with_cursor(TermSize::new(20, 5), CursorShape::Beam),
+            pty: None,
+            ending: None,
+            number: 1,
+            title: tag.to_string(),
+        }
+    }
+
+    /// One PTY-less pane whose title is the tag, so a `Panes` can be told
+    /// apart after it has been swapped around.
+    fn tagged(tag: &str) -> Panes {
+        let mut p = Panes::new(19, 10);
+        p.panes.insert(0, bare(tag));
+        p
+    }
+
+    fn tag(p: &Panes) -> &str {
+        &p.panes[&0].title
+    }
+
+    fn dir(tag: &str) -> PathBuf {
+        PathBuf::from(format!(r"C:\work\{tag}"))
+    }
+
+    fn shell(args: &[&str]) -> Panes {
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.args(args);
+        let mut p = Panes::new(19, 10);
+        p.open_with(0, TermSize::new(80, 10), None, cmd);
+        p
+    }
+
+    /// Tabs named after `tags`, the last one on screen.
+    fn strip_of(tags: &[&str]) -> (Tabs, Panes, Vec<TabId>) {
+        let mut tabs = Tabs::new(&dir(tags[0]), None);
+        let mut active = tagged(tags[0]);
+        let mut ids = vec![tabs.active()];
+        for t in &tags[1..] {
+            ids.push(tabs.add(&mut active, tagged(t), &dir(t), None));
+        }
+        (tabs, active, ids)
+    }
+
+    fn sorted(mut ids: Vec<TabId>) -> Vec<TabId> {
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The panes on screen belong to the active tab, and every other tab has
+    /// exactly its own panes waiting.
+    fn check(tabs: &Tabs, active: &Panes) {
+        assert_eq!(tag(active), tabs.title(tabs.active()), "on screen");
+        let hidden = sorted(tabs.background.keys().copied().collect());
+        let expected = sorted(
+            tabs.strip
+                .tabs()
+                .iter()
+                .copied()
+                .filter(|id| *id != tabs.active())
+                .collect(),
+        );
+        assert_eq!(hidden, expected, "the hidden tabs");
+        for (id, panes) in &tabs.background {
+            assert_eq!(tag(panes), tabs.title(*id), "hidden tab {id}");
+        }
+        assert_eq!(
+            sorted(tabs.meta.keys().copied().collect()),
+            sorted(tabs.strip.tabs().to_vec()),
+            "the tabs with a title"
+        );
+    }
+
+    fn titles(tabs: &Tabs) -> Vec<String> {
+        tabs.items().iter().map(|i| i.title.to_string()).collect()
+    }
+
+    #[test]
+    fn a_new_tab_takes_the_screen_and_the_old_one_waits_behind_it() {
+        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut active = tagged("a");
+        let first = tabs.active();
+        check(&tabs, &active);
+
+        let second = tabs.add(&mut active, tagged("b"), &dir("b"), None);
+        assert_ne!(first, second);
+        assert_eq!(tabs.active(), second);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tag(&active), "b");
+        check(&tabs, &active);
+        assert_eq!(titles(&tabs), ["a", "b"]);
+    }
+
+    #[test]
+    fn every_way_of_switching_brings_that_tabs_own_panes() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
+        assert_eq!(tag(&active), "c");
+
+        assert!(tabs.activate(&mut active, ids[0]));
+        assert_eq!(tag(&active), "a");
+        check(&tabs, &active);
+
+        assert!(tabs.select_next(&mut active));
+        assert_eq!(tag(&active), "b");
+        check(&tabs, &active);
+
+        assert!(tabs.select_previous(&mut active));
+        assert_eq!(tag(&active), "a");
+        assert!(tabs.select_previous(&mut active), "previous wraps");
+        assert_eq!(tag(&active), "c");
+        assert!(tabs.select_next(&mut active), "next wraps");
+        assert_eq!(tag(&active), "a");
+        check(&tabs, &active);
+
+        assert!(tabs.go_to(&mut active, 2));
+        assert_eq!(tag(&active), "c");
+        assert_eq!(tabs.active_index(), 2);
+        check(&tabs, &active);
+    }
+
+    #[test]
+    fn a_switch_that_goes_nowhere_changes_nothing() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b"]);
+        assert!(!tabs.activate(&mut active, ids[1]), "already on screen");
+        assert!(!tabs.activate(&mut active, 99), "no such tab");
+        assert!(!tabs.go_to(&mut active, 2), "no such position");
+        assert_eq!(tabs.active(), ids[1]);
+        assert_eq!(tag(&active), "b");
+        check(&tabs, &active);
+
+        let (mut one, mut only, _) = strip_of(&["a"]);
+        assert!(!one.select_next(&mut only));
+        assert!(!one.select_previous(&mut only));
+        assert_eq!(tag(&only), "a");
+        check(&one, &only);
+    }
+
+    #[test]
+    fn a_tab_whose_panes_are_missing_cannot_take_the_screen() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b"]);
+        tabs.background.remove(&ids[0]);
+        assert!(!tabs.activate(&mut active, ids[0]));
+        assert_eq!(tabs.active(), ids[1], "the strip moved without its panes");
+        assert_eq!(tag(&active), "b");
+    }
+
+    #[test]
+    fn moving_a_tab_reorders_the_list_and_keeps_its_panes_on_screen() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
+        assert!(tabs.move_up());
+        assert_eq!(titles(&tabs), ["a", "c", "b"]);
+        assert!(tabs.move_up());
+        assert_eq!(titles(&tabs), ["c", "a", "b"]);
+        assert!(!tabs.move_up(), "already first");
+        assert!(tabs.move_down());
+        assert_eq!(titles(&tabs), ["a", "c", "b"]);
+        assert_eq!(tabs.active(), ids[2]);
+        assert_eq!(tabs.active_index(), 1);
+        assert_eq!(tabs.id_at(0), Some(ids[0]));
+        assert_eq!(tabs.id_at(2), Some(ids[1]));
+        assert_eq!(tabs.id_at(3), None);
+        check(&tabs, &active);
+        assert!(tabs.activate(&mut active, ids[1]));
+        assert_eq!(tag(&active), "b");
+    }
+
+    #[test]
+    fn closing_a_hidden_tab_leaves_the_screen_alone() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
+        assert!(tabs.close(&mut active, ids[0]));
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.active(), ids[2]);
+        assert_eq!(tag(&active), "c");
+        assert_eq!(titles(&tabs), ["b", "c"]);
+        check(&tabs, &active);
+        assert!(!tabs.close(&mut active, ids[0]), "it is already gone");
+    }
+
+    #[test]
+    fn closing_the_tab_on_screen_shows_its_neighbour() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
+        tabs.activate(&mut active, ids[1]);
+        assert!(tabs.close(&mut active, ids[1]));
+        assert_eq!(tabs.active(), ids[2], "the tab after it");
+        assert_eq!(tag(&active), "c");
+        check(&tabs, &active);
+
+        assert!(tabs.close(&mut active, ids[2]));
+        assert_eq!(tag(&active), "a", "the tab before, when none follows");
+        check(&tabs, &active);
+    }
+
+    #[test]
+    fn the_last_tab_does_not_close() {
+        let (mut tabs, mut active, ids) = strip_of(&["a"]);
+        assert!(!tabs.close(&mut active, ids[0]));
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tag(&active), "a");
+        check(&tabs, &active);
+    }
+
+    /// Pumps until `done`, counting the turns that reported output on screen
+    /// and the turns that flagged a hidden tab.
+    fn pump_until(
+        tabs: &mut Tabs,
+        active: &mut Panes,
+        what: &str,
+        done: impl Fn(&Tabs, &Panes) -> bool,
+    ) -> (usize, usize) {
+        let start = Instant::now();
+        let (mut visible, mut flagged) = (0, 0);
+        while !done(tabs, active) {
+            assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
+            let pumped = tabs.pump(active, Instant::now());
+            visible += pumped.visible as usize;
+            flagged += pumped.flagged as usize;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (visible, flagged)
+    }
+
+    fn hidden_screen(tabs: &Tabs, id: TabId) -> String {
+        tabs.background[&id].panes[&0].term.screen_text()
+    }
+
+    #[test]
+    fn a_hidden_tab_keeps_reading_and_is_flagged_once() {
+        let mut tabs = Tabs::new(&dir("a"), None);
+        let first = tabs.active();
+        let mut active = shell(&[
+            "/D",
+            "/C",
+            "echo early-4410 & ping -n 2 127.0.0.1 > nul & echo late-4410",
+        ]);
+        let second = tabs.add(&mut active, tagged("b"), &dir("b"), None);
+        assert!(!tabs.items()[0].activity);
+
+        let (_, early) = pump_until(&mut tabs, &mut active, "the first output", |t, _| {
+            hidden_screen(t, first).contains("early-4410")
+        });
+        assert_eq!(early, 1, "the first bytes flag the tab");
+        let (visible, late) = pump_until(&mut tabs, &mut active, "the late output", |t, _| {
+            hidden_screen(t, first).contains("late-4410")
+        });
+        assert_eq!(late, 0, "one flag per look, not one per chunk");
+        assert_eq!(visible, 0, "the tab on screen read nothing");
+
+        let items = tabs.items();
+        assert!(items[0].activity, "the hidden tab shows no activity");
+        assert!(!items[1].activity);
+        assert!(!items[0].active && items[1].active);
+        drop(items);
+
+        assert!(tabs.activate(&mut active, first));
+        assert!(!tabs.items()[0].activity, "looking at it clears the flag");
+        assert!(
+            active.panes[&0].term.screen_text().contains("late-4410"),
+            "the grid it comes back with is stale"
+        );
+        assert!(tabs.activate(&mut active, second));
+        assert!(!tabs.items()[0].activity, "nothing new arrived since");
+    }
+
+    #[test]
+    fn output_on_screen_is_reported_as_visible_and_flags_no_tab() {
+        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut active = tagged("a");
+        tabs.add(&mut active, shell(&["/D", "/K"]), &dir("b"), None);
+
+        let (visible, flagged) = pump_until(&mut tabs, &mut active, "the prompt", |_, a| {
+            a.panes[&0].term.screen_text().contains('>')
+        });
+        assert!(visible > 0, "the screen changed and nobody was told");
+        assert_eq!(flagged, 0);
+        assert!(tabs.items().iter().all(|i| !i.activity));
+    }
+
+    #[test]
+    fn a_hidden_shell_that_exits_starts_its_grace_period() {
+        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut active = shell(&["/D", "/C", "exit"]);
+        tabs.add(&mut active, tagged("b"), &dir("b"), None);
+
+        let now = Instant::now();
+        while tabs.ending_deadline(&active).is_none() {
+            assert!(now.elapsed() < WAIT, "the exit was never noticed");
+            tabs.pump(&mut active, now);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(tabs.ending_deadline(&active), Some(now + TAIL_GRACE));
+    }
+
+    #[test]
+    fn closing_the_tab_on_screen_clears_the_flag_of_the_one_that_replaces_it() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b"]);
+        tabs.meta.get_mut(&ids[0]).unwrap().activity = true;
+        assert!(tabs.close(&mut active, ids[1]));
+        assert!(!tabs.items()[0].activity);
+    }
+
+    #[test]
+    fn a_hidden_tab_whose_last_shell_exited_is_closed() {
+        let now = Instant::now();
+        let mut tabs = Tabs::new(&dir("a"), None);
+        let mut active = tagged("a");
+        active.panes.get_mut(&0).unwrap().ending = Some(now);
+        tabs.add(&mut active, tagged("b"), &dir("b"), None);
+
+        let early = tabs.reap(&mut active, now - Duration::from_millis(1), AREA);
+        assert!(
+            !early.any && !early.switched,
+            "its grace period is not over"
+        );
+        assert_eq!(tabs.len(), 2);
+
+        let reaped = tabs.reap(&mut active, now, AREA);
+        assert!(reaped.any);
+        assert!(!reaped.switched, "the tab on screen did not change");
+        assert_eq!(titles(&tabs), ["b"]);
+        assert_eq!(tag(&active), "b");
+        check(&tabs, &active);
+    }
+
+    #[test]
+    fn a_hidden_tab_that_lost_one_pane_of_two_stays_open() {
+        let now = Instant::now();
+        let mut tabs = Tabs::new(&dir("a"), None);
+        let first = tabs.active();
+        let mut active = tagged("a");
+        active.tree.split(0, layout::Orientation::Horizontal);
+        let mut second = bare("a-right");
+        second.ending = Some(now);
+        active.panes.insert(1, second);
+        tabs.add(&mut active, tagged("b"), &dir("b"), None);
+
+        let reaped = tabs.reap(&mut active, now, AREA);
+        assert!(reaped.any && !reaped.switched);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.background[&first].len(), 1);
+        check(&tabs, &active);
+    }
+
+    #[test]
+    fn when_the_tab_on_screen_runs_out_of_panes_its_neighbour_takes_over() {
+        let now = Instant::now();
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b"]);
+        active.panes.get_mut(&0).unwrap().ending = Some(now);
+
+        let reaped = tabs.reap(&mut active, now, AREA);
+        assert!(reaped.any && reaped.switched);
+        assert_eq!(tabs.active(), ids[0]);
+        assert_eq!(tag(&active), "a");
+        assert_eq!(tabs.len(), 1);
+        check(&tabs, &active);
+    }
+
+    #[test]
+    fn the_last_tab_running_out_of_panes_is_left_empty_for_the_caller() {
+        let now = Instant::now();
+        let (mut tabs, mut active, _) = strip_of(&["a"]);
+        active.panes.get_mut(&0).unwrap().ending = Some(now);
+
+        let reaped = tabs.reap(&mut active, now, AREA);
+        assert!(reaped.any);
+        assert!(!reaped.switched);
+        assert!(active.is_empty());
+        assert_eq!(tabs.len(), 1);
+    }
+
+    #[test]
+    fn losing_one_pane_of_two_on_screen_is_not_a_switch() {
+        let now = Instant::now();
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b"]);
+        active.tree.split(0, layout::Orientation::Horizontal);
+        let mut second = bare("b-right");
+        second.ending = Some(now);
+        active.panes.insert(1, second);
+
+        let reaped = tabs.reap(&mut active, now, AREA);
+        assert!(reaped.any && !reaped.switched);
+        assert_eq!(tabs.active(), ids[1]);
+        assert_eq!(active.len(), 1);
+        check(&tabs, &active);
+
+        let nothing = tabs.reap(&mut active, now, AREA);
+        assert!(!nothing.any && !nothing.switched);
+    }
+
+    #[test]
+    fn the_deadline_is_the_earliest_across_every_tab() {
+        let now = Instant::now();
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
+        assert_eq!(tabs.ending_deadline(&active), None);
+
+        active.panes.get_mut(&0).unwrap().ending = Some(now + TAIL_GRACE);
+        assert_eq!(tabs.ending_deadline(&active), Some(now + TAIL_GRACE));
+
+        let hidden = tabs.background.get_mut(&ids[0]).unwrap();
+        hidden.panes.get_mut(&0).unwrap().ending = Some(now);
+        assert_eq!(tabs.ending_deadline(&active), Some(now), "a hidden tab");
+
+        active.panes.get_mut(&0).unwrap().ending = Some(now - TAIL_GRACE);
+        assert_eq!(tabs.ending_deadline(&active), Some(now - TAIL_GRACE));
+    }
+
+    #[test]
+    fn new_metrics_reach_the_hidden_tabs() {
+        let (mut tabs, active, ids) = strip_of(&["a", "b"]);
+        tabs.set_metrics(31, 12);
+        let (header, _) = tabs.background[&ids[0]].chrome(AREA, true);
+        assert_eq!(header.h, 31);
+        let (header, _) = active.chrome(AREA, true);
+        assert_eq!(header.h, 19, "the tab on screen is the caller's to update");
+    }
+
+    #[test]
+    fn the_shells_of_a_tab_are_its_own() {
+        let mut tabs = Tabs::new(&dir("a"), None);
+        let first = tabs.active();
+        let mut active = shell(&["/D", "/K"]);
+        let hidden_pid = active.shell_pids();
+        let second = tabs.add(&mut active, shell(&["/D", "/K"]), &dir("b"), None);
+        let shown_pid = active.shell_pids();
+
+        assert_eq!(hidden_pid.len(), 1);
+        assert_eq!(shown_pid.len(), 1);
+        assert_ne!(hidden_pid, shown_pid);
+        assert_eq!(tabs.shell_pids(&active, first), hidden_pid);
+        assert_eq!(tabs.shell_pids(&active, second), shown_pid);
+        assert_eq!(tabs.shell_pids(&active, 99), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_tab_is_named_after_its_folder_and_shows_the_path_from_home() {
+        let home = Path::new(r"C:\Users\ana");
+        let tabs = Tabs::new(Path::new(r"C:\Users\ana\code\foothy"), Some(home));
+        let items = tabs.items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "foothy");
+        assert_eq!(items[0].path, r"~\code\foothy");
+        assert!(items[0].active);
+        assert!(!items[0].activity);
+        assert_eq!(tabs.title(tabs.active()), "foothy");
+        assert_eq!(tabs.title(99), "");
+
+        assert_eq!(folder_name(home), "ana");
+        assert_eq!(folder_name(Path::new(r"C:\")), r"C:\");
+        assert_eq!(display_path(home, Some(home)), "~");
+        assert_eq!(display_path(Path::new(r"D:\work"), Some(home)), r"D:\work");
+        assert_eq!(
+            display_path(Path::new(r"C:\Users\anabel\x"), Some(home)),
+            r"C:\Users\anabel\x",
+            "a folder that only starts with the same letters is not under home"
+        );
+        assert_eq!(
+            display_path(Path::new(r"C:\Users\ana\x"), None),
+            r"C:\Users\ana\x"
+        );
+    }
+
+    #[test]
+    fn a_tab_added_later_gets_its_own_name_and_path() {
+        let home = Path::new(r"C:\Users\ana");
+        let mut tabs = Tabs::new(home, Some(home));
+        let mut active = tagged("ana");
+        tabs.add(&mut active, tagged("x"), &home.join("x"), Some(home));
+        let items = tabs.items();
+        assert_eq!((items[0].title, items[0].path), ("ana", "~"));
+        assert_eq!((items[1].title, items[1].path), ("x", r"~\x"));
+    }
+
+    #[test]
+    fn a_new_tab_opens_in_the_configured_directory_or_in_home() {
+        let home = Path::new(r"C:\Users\ana");
+        let any = |_: &Path| true;
+        let none = |_: &Path| false;
+        let at_home = Some(home.to_path_buf());
+
+        assert_eq!(new_tab_dir(None, Some(home), none), (at_home.clone(), None));
+        assert_eq!(
+            new_tab_dir(Some("  "), Some(home), none),
+            (at_home.clone(), None)
+        );
+        assert_eq!(new_tab_dir(None, None, any), (None, None));
+        assert_eq!(
+            new_tab_dir(Some(r"D:\work"), Some(home), any),
+            (Some(PathBuf::from(r"D:\work")), None)
+        );
+        assert_eq!(
+            new_tab_dir(Some(r" D:\my work "), Some(home), any).0,
+            Some(PathBuf::from(r"D:\my work"))
+        );
+        assert_eq!(new_tab_dir(Some("~"), Some(home), any).0, at_home);
+        for text in [r"~\code\x", "~/code/x"] {
+            let (got, note) = new_tab_dir(Some(text), Some(home), any);
+            assert_eq!(got, Some(home.join("code").join("x")), "{text}");
+            assert_eq!(note, None);
+        }
+        assert_eq!(
+            new_tab_dir(Some("~tmp"), Some(home), any).0,
+            Some(PathBuf::from("~tmp")),
+            "only a ~ on its own stands for home"
+        );
+        assert_eq!(
+            new_tab_dir(Some(r"~\code"), None, any).0,
+            Some(PathBuf::from(r"~\code")),
+            "with no home there is nothing to expand to"
+        );
+    }
+
+    #[test]
+    fn a_directory_that_does_not_exist_falls_back_to_home_and_says_so() {
+        let home = Path::new(r"C:\Users\ana");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let only_home = |p: &Path| {
+            asked.borrow_mut().push(p.to_path_buf());
+            p == home
+        };
+        let (got, note) = new_tab_dir(Some(r"~\gone"), Some(home), only_home);
+        assert_eq!(got, Some(home.to_path_buf()));
+        let note = note.expect("a note for stderr");
+        assert!(note.contains(r"~\gone"), "{note}");
+        assert!(note.contains("home"), "{note}");
+        assert_eq!(
+            *asked.borrow(),
+            [home.join("gone")],
+            "the expanded path is the one to check"
+        );
+
+        let real = std::env::temp_dir();
+        let missing = real.join("foothy-no-such-directory-8841");
+        let is_dir = |p: &Path| p.is_dir();
+        assert_eq!(
+            new_tab_dir(real.to_str(), Some(home), is_dir),
+            (Some(real.clone()), None)
+        );
+        let (got, note) = new_tab_dir(missing.to_str(), Some(home), is_dir);
+        assert_eq!(got, Some(home.to_path_buf()));
+        assert!(note.is_some());
+    }
+
+    #[test]
+    fn the_question_names_the_tab_and_what_closing_does() {
+        assert_eq!(
+            close_message("foothy"),
+            "\"foothy\" still has a command running. Closing the tab ends it.\n\nClose it anyway?"
+        );
+    }
+}
