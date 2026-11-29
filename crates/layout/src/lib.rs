@@ -391,13 +391,8 @@ impl Tree {
         let remaining = if let Kind::Branch { children, flex, .. } = &mut self.nodes[parent].kind {
             let at = children.iter().position(|&c| c == node).unwrap();
             children.remove(at);
-            let freed = flex.remove(at);
-            let total: f32 = flex.iter().sum();
-            if total > 0.0 {
-                for f in flex.iter_mut() {
-                    *f += freed * (*f / total);
-                }
-            }
+            flex.remove(at);
+            equalize(flex);
             children.clone()
         } else {
             return false;
@@ -433,11 +428,10 @@ impl Tree {
             });
             if let Kind::Branch { children, flex, .. } = &mut self.nodes[parent].kind {
                 let at = children.iter().position(|&c| c == target_node).unwrap();
-                let half = flex[at] / 2.0;
-                flex[at] = half;
                 let slot = if zone.before() { at } else { at + 1 };
-                flex.insert(slot, half);
+                flex.insert(slot, 0.0);
                 children.insert(slot, leaf);
+                equalize(flex);
             }
         } else {
             let existing = self.alloc(Node {
@@ -632,6 +626,11 @@ impl Tree {
     }
 }
 
+fn equalize(flex: &mut [f32]) {
+    let share = 1.0 / flex.len() as f32;
+    flex.fill(share);
+}
+
 fn span_of(rect: Rect, orientation: Orientation) -> f32 {
     match orientation {
         Orientation::Horizontal => rect.w,
@@ -718,9 +717,98 @@ mod tests {
         let b = t.split(0, Orientation::Horizontal).unwrap();
         let c = t.split(b, Orientation::Horizontal).unwrap();
         let l = t.layout(AREA);
-        assert_close(l[&0].w, 50.0);
-        assert_close(l[&b].w, 25.0);
-        assert_close(l[&c].w, 25.0);
+        assert_eq!(l.len(), 3);
+        for p in [0, b, c] {
+            assert_close(l[&p].w, 100.0 / 3.0);
+            assert_close(l[&p].h, 100.0);
+        }
+    }
+
+    #[test]
+    fn every_split_on_one_axis_shares_the_row_equally() {
+        let mut t = Tree::new();
+        let mut last = 0;
+        for n in 2..=5 {
+            last = t.split(last, Orientation::Horizontal).unwrap();
+            let l = t.layout(AREA);
+            assert_eq!(l.len(), n);
+            for r in l.values() {
+                assert_close(r.w, 100.0 / n as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn splitting_the_first_pane_also_shares_equally() {
+        let mut t = Tree::new();
+        let b = t.split(0, Orientation::Horizontal).unwrap();
+        let c = t.split(0, Orientation::Horizontal).unwrap();
+        let l = t.layout(AREA);
+        for p in [0, b, c] {
+            assert_close(l[&p].w, 100.0 / 3.0);
+        }
+    }
+
+    #[test]
+    fn closing_shares_the_freed_space_equally() {
+        let mut t = Tree::new();
+        let b = t.split(0, Orientation::Horizontal).unwrap();
+        let c = t.split(b, Orientation::Horizontal).unwrap();
+        let d = t.split(c, Orientation::Horizontal).unwrap();
+        assert!(t.resize(0, 0.3));
+        assert!(t.close(c));
+        let l = t.layout(AREA);
+        assert_eq!(l.len(), 3);
+        for p in [0, b, d] {
+            assert_close(l[&p].w, 100.0 / 3.0);
+        }
+    }
+
+    #[test]
+    fn a_split_resets_a_manual_resize_in_its_row() {
+        let mut t = Tree::new();
+        let b = t.split(0, Orientation::Horizontal).unwrap();
+        assert!(t.resize(0, 0.2));
+        assert_close(t.layout(AREA)[&0].w, 70.0);
+        let c = t.split(b, Orientation::Horizontal).unwrap();
+        let l = t.layout(AREA);
+        for p in [0, b, c] {
+            assert_close(l[&p].w, 100.0 / 3.0);
+        }
+    }
+
+    #[test]
+    fn equal_sharing_stays_inside_the_branch_that_changed() {
+        //   +-----+-----+      +-----+-----+
+        //   |     |  b  |      |     |  b  |
+        //   |  0  +-----+  ->  |  0  +--+--+
+        //   |     |  c  |      |     |c |d |
+        //   +-----+-----+      +-----+--+--+
+        let mut t = Tree::new();
+        let b = t.split(0, Orientation::Horizontal).unwrap();
+        let c = t.split(b, Orientation::Vertical).unwrap();
+        assert!(t.resize(0, 0.2));
+        let d = t.split(c, Orientation::Horizontal).unwrap();
+        let l = t.layout(AREA);
+        assert_close(l[&0].w, 70.0);
+        assert_close(l[&b].w, 30.0);
+        assert_close(l[&c].w, 15.0);
+        assert_close(l[&d].w, 15.0);
+        assert_close(l[&c].h, 50.0);
+    }
+
+    #[test]
+    fn moving_a_pane_into_a_row_shares_it_equally() {
+        let mut t = Tree::new();
+        let b = t.split(0, Orientation::Horizontal).unwrap();
+        let c = t.split(b, Orientation::Vertical).unwrap();
+        assert!(t.move_pane(c, 0, DropZone::Left));
+        let l = t.layout(AREA);
+        assert_eq!(l.len(), 3);
+        for p in [0, b, c] {
+            assert_close(l[&p].w, 100.0 / 3.0);
+            assert_close(l[&p].h, 100.0);
+        }
     }
 
     #[test]
