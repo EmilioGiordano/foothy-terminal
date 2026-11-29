@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,6 +51,15 @@ fn short_title(title: &str) -> Option<String> {
     }
     let tail = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
     (!tail.is_empty()).then(|| tail.to_string())
+}
+
+// The replies answer `ESC [ 6 n`: ConPTY blocks the child until they arrive.
+fn feed_and_reply(term: &mut Terminal, bytes: &[u8], out: &mut impl Write) {
+    term.feed(bytes);
+    let replies = term.take_pty_replies();
+    if !replies.is_empty() {
+        let _ = out.write_all(&replies).and_then(|()| out.flush());
+    }
 }
 
 /// Every pane, the tree that arranges them, and which one has the keyboard.
@@ -188,11 +198,7 @@ impl Panes {
 
             if !read.bytes.is_empty() {
                 out.read = true;
-                pane.term.feed(&read.bytes);
-                let replies = pane.term.take_pty_replies();
-                if !replies.is_empty() {
-                    let _ = pty.write(&replies);
-                }
+                feed_and_reply(&mut pane.term, &read.bytes, pty);
                 for event in pane.term.drain_events() {
                     if let TermEvent::Title(t) = event {
                         pane.title = t;
@@ -423,7 +429,65 @@ impl TerminalArea {
 }
 
 #[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::mpsc::Sender;
+    use vt_core::pty::PtyEvent;
+
+    #[derive(Clone, Default)]
+    pub struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Sink {
+        pub fn taken(&self) -> Vec<u8> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub struct Wire {
+        tx: Sender<PtyEvent>,
+        pub written: Sink,
+    }
+
+    impl Wire {
+        pub fn say(&self, bytes: &[u8]) {
+            self.tx.send(PtyEvent::Output(bytes.to_vec())).unwrap();
+        }
+    }
+
+    pub fn bare(number: usize) -> Pane {
+        Pane {
+            term: Terminal::with_cursor(TermSize::new(20, 5), CursorShape::Beam),
+            pty: None,
+            ending: None,
+            number,
+            title: String::new(),
+        }
+    }
+
+    pub fn wired(number: usize) -> (Pane, Wire) {
+        let written = Sink::default();
+        let (pty, tx) = Pty::detached(Box::new(written.clone()));
+        let mut pane = bare(number);
+        pane.pty = Some(pty);
+        (pane, Wire { tx, written })
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::fake::{bare, wired};
     use super::*;
     use layout::Orientation;
 
@@ -565,21 +629,10 @@ mod tests {
         c
     }
 
-    fn bare(number: usize) -> Pane {
-        Pane {
-            term: Terminal::with_cursor(TermSize::new(20, 5), CursorShape::Beam),
-            pty: None,
-            ending: None,
-            number,
-            title: String::new(),
-        }
-    }
-
     fn screen(p: &Panes, id: PaneId) -> String {
         p.panes[&id].term.screen_text()
     }
 
-    /// Pumps until `done`, and says whether any pump reported bytes.
     fn pump_until(p: &mut Panes, what: &str, done: impl Fn(&Panes) -> bool) -> bool {
         let start = Instant::now();
         let mut read = false;
@@ -593,6 +646,54 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         read
+    }
+
+    #[test]
+    fn a_cursor_query_is_answered_on_the_writer() {
+        let mut term = Terminal::new(TermSize::new(20, 5));
+        let mut out = Vec::new();
+
+        feed_and_reply(&mut term, b"ab", &mut out);
+        assert_eq!(out, b"", "plain text asks for nothing");
+        assert_eq!(term.line_text(0), "ab");
+
+        feed_and_reply(&mut term, b"\x1b[6n", &mut out);
+        assert_eq!(String::from_utf8_lossy(&out), "\x1b[1;3R");
+
+        feed_and_reply(&mut term, b"\r\n\x1b[6n", &mut out);
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "\x1b[1;3R\x1b[2;1R",
+            "each query gets its own answer, in order"
+        );
+        assert_eq!(term.take_pty_replies(), b"", "an answer is sent once");
+    }
+
+    #[test]
+    fn pump_answers_the_cursor_query_of_every_pane_on_its_own_pty() {
+        let mut p = split_panes(Orientation::Horizontal);
+        let (first, one) = wired(1);
+        let (second, two) = wired(2);
+        p.panes.insert(0, first);
+        p.panes.insert(1, second);
+        p.focus = 0;
+
+        one.say(b"\x1b[6n");
+        two.say(b"xyz\x1b[6n");
+        let pumped = p.pump(Instant::now());
+        assert!(pumped.read);
+        assert_eq!(String::from_utf8_lossy(&one.written.taken()), "\x1b[1;1R");
+        assert_eq!(
+            String::from_utf8_lossy(&two.written.taken()),
+            "\x1b[1;4R",
+            "the pane without the keyboard is answered too"
+        );
+        assert_eq!(screen(&p, 1), "xyz");
+
+        let quiet = p.pump(Instant::now());
+        assert!(!quiet.read);
+        assert_eq!(one.written.taken(), b"");
+        assert_eq!(p.ending_deadline(), None, "an open wire is a live pane");
     }
 
     #[test]
