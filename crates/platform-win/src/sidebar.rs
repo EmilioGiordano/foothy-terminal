@@ -254,15 +254,14 @@ pub fn draw(
     };
     c.fill(geo.sidebar, BACKGROUND);
 
-    for (i, row) in geo.rows.iter().enumerate() {
-        let tab = geo.first + i;
-        let Some(item) = items.get(tab) else {
+    for (tab, item) in items.iter().enumerate() {
+        let Some(row) = geo.row(tab) else {
             continue;
         };
         if geo.collapsed {
-            c.square(*row, item, hover == Hit::Row(tab));
+            c.square(row, item, hover == Hit::Row(tab));
         } else {
-            c.row(geo, *row, item, hover, tab);
+            c.row(geo, row, item, hover, tab);
         }
     }
 
