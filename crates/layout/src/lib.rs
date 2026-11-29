@@ -224,8 +224,7 @@ impl Tree {
         self.split_towards(pane, zone)
     }
 
-    /// Splits `pane`, putting the new one on the side `zone` names. The new pane
-    /// takes half of the one it came from.
+    /// Splits `pane`, putting the new one on the side `zone` names.
     pub fn split_towards(&mut self, pane: PaneId, zone: DropZone) -> Option<PaneId> {
         let node = self.find(pane)?;
         let new_pane = self.next_pane;
