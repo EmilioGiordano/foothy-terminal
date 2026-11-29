@@ -32,7 +32,6 @@ impl Field {
         self.text[self.cursor..].chars().next()
     }
 
-    /// Returns false for a key that is not an edit, which is the caller's.
     pub fn key(&mut self, key: &Key) -> bool {
         match key {
             Key::Char(c) if !c.is_control() => {
