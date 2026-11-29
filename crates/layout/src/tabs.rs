@@ -22,12 +22,9 @@ impl Strip {
         &self.order
     }
 
+    #[allow(clippy::len_without_is_empty, reason = "a strip always has one tab")]
     pub fn len(&self) -> usize {
         self.order.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        false
     }
 
     pub fn active(&self) -> TabId {
