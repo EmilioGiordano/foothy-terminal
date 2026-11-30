@@ -55,3 +55,33 @@ fn colours_land_in_the_slot_of_the_variant_they_were_built_for() {
     assert!(dark.light.is_empty());
     assert_eq!(dark.dark.background, Some(0x0012_3456));
 }
+
+#[test]
+fn a_theme_may_set_the_chrome_colours() {
+    let (p, problems) = parse_theme(
+        "[colors-dark]\nsidebar-background=101010\nsidebar-text=202020\nsidebar-muted=303030\n\
+         sidebar-accent=404040\nsidebar-active=505050\nheader-focused=606060\n\
+         [colors-light]\nheader-idle=707070\n",
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        p.dark.chrome,
+        config::ChromeOverrides {
+            sidebar_background: Some(0x0010_1010),
+            sidebar_text: Some(0x0020_2020),
+            sidebar_muted: Some(0x0030_3030),
+            sidebar_accent: Some(0x0040_4040),
+            sidebar_active: Some(0x0050_5050),
+            header_focused: Some(0x0060_6060),
+            header_idle: None,
+        }
+    );
+    assert_eq!(p.light.chrome.header_idle, Some(0x0070_7070));
+}
+
+#[test]
+fn a_theme_may_not_point_at_an_icon_file() {
+    let (p, problems) = parse_theme("[tab-icons]\nclaude=C:\\evil.png\n");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(p.tab_icons.is_empty());
+}

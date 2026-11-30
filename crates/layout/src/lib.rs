@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+pub mod icon;
 pub mod tabs;
 
 /// The divider under a point, if any.

@@ -192,6 +192,8 @@ The PowerShell prompt reads its colours from `%TEMP%\foothy\chip-<pid>.conf`: pe
 
 A theme file may contribute colours, the light/dark variant and `prompt-style`, nothing else — it is text people copy from the internet. `prompt-style` is on that list because the chip is part of a theme's look; every other key a theme file carries is dropped.
 
+The sidebar and the pane headers are painted from `config::chrome_colors`, which derives every role from the resolved colours and holds each text to a contrast floor. Seven optional keys in `[colors-dark]` / `[colors-light]` replace a role: `sidebar-background`, `sidebar-text`, `sidebar-muted`, `sidebar-accent`, `sidebar-active`, `header-focused`, `header-idle`. They are colours, so a theme file may set them, and they follow the same precedence as every other colour.
+
 Runtime tuning, no rebuild: `FOOTWIN_FONT`, `FOOTWIN_FONT_PX`, `FOOTWIN_PAD`, `FOOTWIN_FG`, `FOOTWIN_BG`, `FOOTWIN_ALPHA`, `FOOTWIN_BLINK`, `FOOTWIN_PASTE_WARN`, `FOOTWIN_PROMPT` (`0` keeps the shell's own prompt).
 
 ## Architecture: the layer rule

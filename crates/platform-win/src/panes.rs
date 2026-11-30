@@ -399,6 +399,17 @@ impl Panes {
             .collect()
     }
 
+    /// What the focused pane's shell last said it was running. A shell whose
+    /// child is gone is running nothing, whatever its last mark claimed.
+    pub fn command(&self) -> Option<&str> {
+        let pane = self.focused()?;
+        let live = pane
+            .pty
+            .as_ref()
+            .is_some_and(|pty| pty.child_exited().is_none());
+        live.then(|| pane.term.command_name()).flatten()
+    }
+
     /// Splits the focused pane towards `zone` and focuses the new one.
     pub fn split(&mut self, zone: DropZone) -> Option<PaneId> {
         let new = self.tree.split_towards(self.focus, zone)?;
@@ -1216,6 +1227,38 @@ mod tests {
             "an idle shell must not ask before closing"
         );
         assert!(!crate::process::children_of(&p.shell_pids()).is_empty());
+    }
+
+    #[test]
+    fn the_focused_pane_reports_what_its_shell_said_it_is_running() {
+        let mut p = split_panes(Orientation::Horizontal);
+        let (first, wire) = wired(1);
+        let (second, other) = wired(2);
+        p.panes.insert(0, first);
+        p.panes.insert(1, second);
+        p.focus = 0;
+        assert_eq!(p.command(), None, "nothing has been said yet");
+
+        wire.say(b"\x1b]133;C;cmd=claude\x1b\\");
+        other.say(b"\x1b]133;C;cmd=npm\x1b\\");
+        p.pump(Instant::now());
+        assert_eq!(p.command(), Some("claude"));
+        p.focus = 1;
+        assert_eq!(p.command(), Some("npm"), "the focused pane, not the first");
+        p.focus = 0;
+
+        wire.say(b"\x1b]133;D;0\x1b\\");
+        p.pump(Instant::now());
+        assert_eq!(p.command(), None, "the command ended");
+
+        wire.say(b"\x1b]133;C;cmd=cargo\x1b\\");
+        p.pump(Instant::now());
+        assert_eq!(p.command(), Some("cargo"));
+        p.panes.get_mut(&0).unwrap().pty = None;
+        assert_eq!(p.command(), None, "a pane with no shell runs nothing");
+
+        p.focus = 7;
+        assert_eq!(p.command(), None, "no such pane");
     }
 
     #[test]

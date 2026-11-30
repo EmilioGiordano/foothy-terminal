@@ -11,6 +11,7 @@ enum Section {
     Main,
     Dark,
     Light,
+    TabIcons,
     Other,
 }
 
@@ -34,6 +35,7 @@ pub fn parse(text: &str) -> (Partial, Vec<Problem>) {
                         "main" => Section::Main,
                         "colors-dark" | "colors" => Section::Dark,
                         "colors-light" | "colors2" => Section::Light,
+                        "tab-icons" => Section::TabIcons,
                         _ => Section::Other,
                     }
                 }
@@ -71,6 +73,7 @@ pub fn parse(text: &str) -> (Partial, Vec<Problem>) {
             Section::Main => main_key(&mut out, key, value),
             Section::Dark => colors_key(&mut out, Variant::Dark, key, value),
             Section::Light => colors_key(&mut out, Variant::Light, key, value),
+            Section::TabIcons => tab_icon_key(&mut out, key, value),
             Section::Other => Ok(()),
         };
         if let Err(message) = result {
@@ -204,6 +207,16 @@ fn main_key(out: &mut Partial, key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The key is a command name, folded the way the icon ladder matches one.
+fn tab_icon_key(out: &mut Partial, key: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("tab icon '{key}' has no file"));
+    }
+    out.tab_icons
+        .insert(key.to_ascii_lowercase(), value.to_string());
+    Ok(())
+}
+
 fn colors_key(out: &mut Partial, variant: Variant, key: &str, value: &str) -> Result<(), String> {
     // The colour sections carry alpha too, not only [main].
     if key == "alpha" {
@@ -232,6 +245,13 @@ fn colors_key(out: &mut Partial, variant: Variant, key: &str, value: &str) -> Re
         "background" => c.background = Some(color(value)?),
         "selection-foreground" => c.selection_foreground = Some(color(value)?),
         "selection-background" => c.selection_background = Some(color(value)?),
+        "sidebar-background" => c.chrome.sidebar_background = Some(color(value)?),
+        "sidebar-text" => c.chrome.sidebar_text = Some(color(value)?),
+        "sidebar-muted" => c.chrome.sidebar_muted = Some(color(value)?),
+        "sidebar-accent" => c.chrome.sidebar_accent = Some(color(value)?),
+        "sidebar-active" => c.chrome.sidebar_active = Some(color(value)?),
+        "header-focused" => c.chrome.header_focused = Some(color(value)?),
+        "header-idle" => c.chrome.header_idle = Some(color(value)?),
         "cursor" => {
             let (text, cursor) = two_colors(value)?;
             c.cursor = Some(CursorColors { text, cursor })

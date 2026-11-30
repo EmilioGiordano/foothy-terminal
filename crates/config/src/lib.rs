@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
+
 mod chip;
+mod chrome;
 mod ini;
 mod theme;
 
@@ -6,6 +9,7 @@ pub use chip::{
     ChipColors, ChipStyle, Pill, SENTINEL_BRANCH, SENTINEL_BRANCH_ICON, SENTINEL_FOLDER_ICON,
     SENTINEL_PATH, SENTINEL_PILL, SENTINELS, chip_aliases, chip_colors, mix,
 };
+pub use chrome::{ChromeColors, ChromeOverrides, chrome_colors};
 pub use ini::{Problem, parse};
 pub use theme::{bundled, bundled_names};
 
@@ -54,6 +58,7 @@ pub struct PartialColors {
     pub cursor: Option<CursorColors>,
     pub selection_foreground: Option<u32>,
     pub selection_background: Option<u32>,
+    pub chrome: ChromeOverrides,
 }
 
 impl Default for PartialColors {
@@ -65,11 +70,14 @@ impl Default for PartialColors {
             cursor: None,
             selection_foreground: None,
             selection_background: None,
+            chrome: ChromeOverrides::default(),
         }
     }
 }
 
 impl PartialColors {
+    /// Chrome overrides do not count: a lone `sidebar-accent` under
+    /// [colors-dark] would otherwise hide a theme that only has a light side.
     pub fn is_empty(&self) -> bool {
         self.foreground.is_none()
             && self.background.is_none()
@@ -97,6 +105,7 @@ impl PartialColors {
             cursor: over.cursor.or(base.cursor),
             selection_foreground: over.selection_foreground.or(base.selection_foreground),
             selection_background: over.selection_background.or(base.selection_background),
+            chrome: ChromeOverrides::merge(base.chrome, over.chrome),
         }
     }
 }
@@ -142,13 +151,17 @@ pub struct Partial {
     pub settings: Settings,
     pub dark: PartialColors,
     pub light: PartialColors,
+    pub tab_icons: BTreeMap<String, String>,
 }
 
 pub fn merge(base: Partial, over: Partial) -> Partial {
+    let mut tab_icons = base.tab_icons;
+    tab_icons.extend(over.tab_icons);
     Partial {
         settings: Settings::merge(base.settings, over.settings),
         dark: PartialColors::merge(base.dark, over.dark),
         light: PartialColors::merge(base.light, over.light),
+        tab_icons,
     }
 }
 
@@ -170,6 +183,8 @@ fn from_theme(theme: Partial) -> Partial {
         },
         dark: theme.dark,
         light: theme.light,
+        // Theme text is copied from the internet: it may not name a file.
+        tab_icons: BTreeMap::new(),
     }
 }
 
@@ -182,6 +197,7 @@ pub fn into_variant(variant: Variant, colors: PartialColors, settings: Settings)
         settings,
         dark,
         light,
+        tab_icons: BTreeMap::new(),
     }
 }
 
@@ -192,6 +208,7 @@ pub struct Colors {
     pub palette: [u32; 256],
     pub cursor: Option<CursorColors>,
     pub selection: Option<SelectionColors>,
+    pub chrome: ChromeOverrides,
 }
 
 impl Colors {
@@ -218,6 +235,7 @@ pub struct Config {
     pub restore_session: bool,
     pub variant: Variant,
     pub colors: Colors,
+    pub tab_icons: BTreeMap<String, String>,
 }
 
 pub const DEFAULT_FOREGROUND: u32 = 0x00ff_ffff;
@@ -278,7 +296,9 @@ impl Default for Config {
                 palette: default_palette(),
                 cursor: None,
                 selection: None,
+                chrome: ChromeOverrides::default(),
             },
+            tab_icons: BTreeMap::new(),
         }
     }
 }
@@ -338,7 +358,9 @@ impl Partial {
                     }),
                     _ => None,
                 },
+                chrome: c.chrome,
             },
+            tab_icons: self.tab_icons.clone(),
         }
     }
 }

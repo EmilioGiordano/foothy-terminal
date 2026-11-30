@@ -13,21 +13,19 @@ pub fn children_of(parents: &[u32]) -> Vec<u32> {
     if snapshot == INVALID_HANDLE_VALUE {
         return Vec::new();
     }
-
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     // Process32FirstW fails unless dwSize is filled in first.
     entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-
-    let mut children = Vec::new();
+    let mut out = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
     while more {
         if parents.contains(&entry.th32ParentProcessID) {
-            children.push(entry.th32ProcessID);
+            out.push(entry.th32ProcessID);
         }
         more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
     }
     unsafe { CloseHandle(snapshot) };
-    children
+    out
 }
 
 #[cfg(test)]
