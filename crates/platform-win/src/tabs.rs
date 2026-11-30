@@ -1,15 +1,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use input::Key;
 use input::field::Field;
 use layout::Rect;
+use layout::icon::{self, Icon, Place};
 use layout::tabs::{Strip, TabId};
 
-use crate::apps::{App, Icon, Place};
 use crate::panes::Panes;
-use crate::process;
 use crate::sidebar::Item;
 
 #[derive(Default)]
@@ -19,11 +18,13 @@ struct Meta {
     path: String,
     name: Option<String>,
     activity: bool,
-    app: Option<App>,
+    command: Option<String>,
     place: Place,
 }
 
 impl Meta {
+    /// The `.git` probe only runs when the directory changes: OSC 7 reports it
+    /// once per prompt, and this is called every frame.
     fn show(&mut self, dir: Option<&Path>, home: Option<&Path>) {
         if self.dir.as_deref() == dir {
             return;
@@ -41,7 +42,7 @@ impl Meta {
     }
 
     fn icon(&self) -> Icon {
-        self.app.map_or(Icon::Shell(self.place), Icon::Cli)
+        icon::pick(self.command.as_deref(), self.place)
     }
 }
 
@@ -158,15 +159,12 @@ pub struct Reaped {
     pub switched: bool,
 }
 
-const APP_SCAN_EVERY: Duration = Duration::from_millis(1000);
-
 pub struct Tabs {
     strip: Strip,
     background: HashMap<TabId, Panes>,
     meta: HashMap<TabId, Meta>,
     home: Option<PathBuf>,
     rename: Option<Rename>,
-    scanned_at: Option<Instant>,
 }
 
 impl Tabs {
@@ -179,7 +177,6 @@ impl Tabs {
             meta,
             home,
             rename: None,
-            scanned_at: None,
         }
     }
 
@@ -201,14 +198,7 @@ impl Tabs {
 
     fn refresh(&mut self, active: &Panes) {
         let shown = self.strip.active();
-        let now = Instant::now();
-        let scan = self
-            .scanned_at
-            .is_none_or(|at| now.duration_since(at) >= APP_SCAN_EVERY);
-        if scan {
-            self.scanned_at = Some(now);
-        }
-        let mut seen: Vec<(TabId, Option<PathBuf>, Option<Option<App>>)> = Vec::new();
+        let mut seen: Vec<(TabId, Option<PathBuf>, Option<String>)> = Vec::new();
         for id in self.meta.keys() {
             let panes = if *id == shown {
                 Some(active)
@@ -216,19 +206,16 @@ impl Tabs {
                 self.background.get(id)
             };
             let Some(panes) = panes else { continue };
-            let app = scan.then(|| {
-                panes
-                    .focused_pid()
-                    .and_then(|pid| App::pick(&process::descendants(&[pid])))
-            });
-            seen.push((*id, panes.dir().map(Path::to_path_buf), app));
+            seen.push((
+                *id,
+                panes.dir().map(Path::to_path_buf),
+                panes.command().map(str::to_string),
+            ));
         }
-        for (id, dir, app) in &seen {
-            if let Some(meta) = self.meta.get_mut(id) {
+        for (id, dir, command) in seen {
+            if let Some(meta) = self.meta.get_mut(&id) {
                 meta.show(dir.as_deref(), self.home.as_deref());
-                if let Some(app) = app {
-                    meta.app = *app;
-                }
+                meta.command = command;
             }
         }
     }
@@ -254,6 +241,7 @@ impl Tabs {
                     activity: meta.activity,
                     cursor: edit.map(|r| r.field.cursor()),
                     icon: meta.icon(),
+                    command: meta.command.as_deref(),
                 })
             })
             .collect()
@@ -1315,8 +1303,32 @@ mod tests {
             .expect("a .git file");
         let mut meta = Meta::default();
         meta.show(Some(&root), None);
-        assert_eq!(meta.icon(), Icon::Shell(Place::Repo));
+        assert_eq!(meta.icon(), Icon::Place(Place::Repo));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_running_command_takes_the_icon_over_and_gives_it_back_when_it_ends() {
+        let mut meta = Meta::default();
+        meta.show(
+            Some(Path::new(r"C:\Users\ana")),
+            Some(Path::new(r"C:\Users\ana")),
+        );
+        assert_eq!(meta.icon(), Icon::Place(Place::Home));
+
+        meta.command = Some("claude".to_string());
+        assert_eq!(meta.icon(), Icon::Claude);
+        meta.command = Some(r"C:\tools\codex.exe --yolo".to_string());
+        assert_eq!(meta.icon(), Icon::Agent(['C', 'x']));
+        meta.command = Some("cargo test".to_string());
+        assert_eq!(meta.icon(), Icon::Command);
+
+        meta.command = None;
+        assert_eq!(
+            meta.icon(),
+            Icon::Place(Place::Home),
+            "the place is still known once nothing runs"
+        );
     }
 
     #[test]
