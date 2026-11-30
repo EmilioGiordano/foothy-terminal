@@ -5,6 +5,7 @@ use layout::icon::{self, Icon, Place};
 use layout::tabs::{Geometry, TOOLTIP_PAD};
 use render::Renderer;
 
+use crate::logo::Logos;
 use crate::sidebar::{self, Glyphs, Item};
 
 pub const DELAY: Duration = Duration::from_millis(500);
@@ -42,6 +43,7 @@ fn lines(item: &Item, tab: usize) -> Vec<(String, u32)> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     r: &mut Renderer,
     buf: &mut [u32],
@@ -50,6 +52,7 @@ pub fn draw(
     tab: usize,
     item: &Item,
     glyphs: &Glyphs,
+    logos: &mut Logos,
 ) {
     let (cw, ch) = r.cell_size();
     let text = lines(item, tab);
@@ -70,14 +73,17 @@ pub fn draw(
     r.outline_area(buf, win.0, win.1, area, sidebar::MUTED, 255);
 
     let (x, y) = (px(frame.x + TOOLTIP_PAD), px(frame.y + TOOLTIP_PAD));
+    let box_icon = (x, y, ICON_COLS * cw, ch);
+    let logo = logos.get(item.command, box_icon.2, box_icon.3);
     sidebar::draw_icon(
         r,
         buf,
         win,
-        (x, y, ICON_COLS * cw, ch),
+        box_icon,
         item.icon,
         sidebar::icon_color(item.icon, item.active),
         sidebar::BACKGROUND,
+        logo.as_deref(),
     );
     for (i, (line, fg)) in text.iter().enumerate() {
         let indent = if i == 0 { ICON_COLS } else { 0 };
@@ -165,6 +171,10 @@ mod tests {
     }
 
     fn shoot(sidebar: Sidebar, item: &Item, tab: usize) -> Shot {
+        shoot_logos(sidebar, item, tab, &mut Logos::none())
+    }
+
+    fn shoot_logos(sidebar: Sidebar, item: &Item, tab: usize, logos: &mut Logos) -> Shot {
         let font = std::fs::read(crate::FONT_PATH).expect("the system font");
         let mut r = Renderer::new(&font, 20.0, &config::default_palette()).unwrap();
         let (cw, ch) = r.cell_size();
@@ -177,7 +187,7 @@ mod tests {
         let geo = geometry(window, sidebar, 3, 0, metrics);
         let glyphs = Glyphs::pick(|c| r.has_glyph(c), 'x');
         let mut buf = vec![SENTINEL; WIN.0 * WIN.1];
-        draw(&mut r, &mut buf, WIN, &geo, tab, item, &glyphs);
+        draw(&mut r, &mut buf, WIN, &geo, tab, item, &glyphs, logos);
         let text = lines(item, tab);
         let cols = text
             .iter()
@@ -235,6 +245,25 @@ mod tests {
         assert!(
             s.count(frame, |p| p == sidebar::icon_color(it.icon, it.active)) > 0,
             "no icon"
+        );
+    }
+
+    #[test]
+    fn the_tooltip_shows_the_user_logo_instead_of_the_built_in_mark() {
+        use crate::logo::tests::{rgba_png, scratch, write};
+        const GREEN: u32 = 0x0000_ff00;
+        let dir = scratch("tooltip-logo");
+        write(&dir, "codex.png", &rgba_png(64, [0, 255, 0, 255]));
+        let mut logos = Logos::new(Some(dir), std::collections::BTreeMap::new());
+        let mut it = item("foothy", "", Icon::Claude);
+        it.command = Some("codex");
+        let s = shoot_logos(rail(), &it, 1, &mut logos);
+        let frame = s.frame.expect("a tooltip");
+        assert!(s.count(frame, |p| p == GREEN) > 8, "no logo");
+        assert_eq!(
+            s.count(frame, |p| p == sidebar::CLAUDE_MARK),
+            0,
+            "the built-in mark is still there"
         );
     }
 

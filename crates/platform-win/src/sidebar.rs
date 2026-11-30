@@ -3,7 +3,9 @@ use layout::icon::{Icon, Place};
 use layout::tabs::{DOT, Geometry, Hit, ICON_GAP, INSET, RAIL_BAR};
 use render::Renderer;
 use render::icons::Mask;
+use render::image::Rgba;
 
+use crate::logo::Logos;
 use crate::{CLOSE_HOVER, DIVIDER_COLOR};
 
 pub const BACKGROUND: u32 = 0x001a_2f38;
@@ -110,6 +112,7 @@ struct Canvas<'a> {
     cw: f32,
     ch: f32,
     glyphs: &'a Glyphs,
+    logos: &'a mut Logos,
 }
 
 impl Canvas<'_> {
@@ -158,6 +161,7 @@ impl Canvas<'_> {
     /// and a hovered row blended against the plain one shows a dark halo.
     fn icon(&mut self, r: Rect, item: &Item, bg: u32) {
         let area = (px(r.x), px(r.y), px(r.w), px(r.h));
+        let logo = self.logos.get(item.command, area.2, area.3);
         draw_icon(
             self.renderer,
             self.buf,
@@ -166,6 +170,7 @@ impl Canvas<'_> {
             item.icon,
             icon_color(item.icon, item.active),
             bg,
+            logo.as_deref(),
         );
     }
 
@@ -300,6 +305,10 @@ impl Canvas<'_> {
 
 /// The monogram goes inside the dashed box, which is why it is drawn smaller
 /// than a cell rather than with `draw_text`.
+///
+/// `logo` is the user's own file for this command: it replaces the whole
+/// ladder, the built-in Claude mark included.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_icon(
     renderer: &mut Renderer,
     buf: &mut [u32],
@@ -308,7 +317,12 @@ pub fn draw_icon(
     icon: Icon,
     fg: u32,
     bg: u32,
+    logo: Option<&Rgba>,
 ) {
+    if let Some(logo) = logo {
+        render::image::draw(buf, win.0, win.1, area, logo, bg);
+        return;
+    }
     renderer.draw_mask(buf, win.0, win.1, area, mask(icon), fg, bg);
     let Icon::Agent(monogram) = icon else {
         return;
@@ -334,6 +348,7 @@ fn row_background(item: &Item, hovered: bool) -> u32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     renderer: &mut Renderer,
     buf: &mut [u32],
@@ -342,6 +357,7 @@ pub fn draw(
     items: &[Item],
     hover: Hit,
     glyphs: &Glyphs,
+    logos: &mut Logos,
 ) {
     let (cw, ch) = renderer.cell_size();
     let mut c = Canvas {
@@ -352,6 +368,7 @@ pub fn draw(
         cw: cw as f32,
         ch: ch as f32,
         glyphs,
+        logos,
     };
     c.fill(geo.sidebar, BACKGROUND);
 
@@ -579,6 +596,17 @@ mod tests {
     }
 
     fn shoot_in(window: Rect, font_px: f32, sidebar: Sidebar, items: &[Item], hover: Hit) -> Shot {
+        shoot_logos(window, font_px, sidebar, items, hover, &mut Logos::none())
+    }
+
+    fn shoot_logos(
+        window: Rect,
+        font_px: f32,
+        sidebar: Sidebar,
+        items: &[Item],
+        hover: Hit,
+        logos: &mut Logos,
+    ) -> Shot {
         let font = std::fs::read(crate::FONT_PATH).expect("the system font");
         let mut renderer = Renderer::new(&font, font_px, &config::default_palette()).unwrap();
         let (cw, ch) = renderer.cell_size();
@@ -591,7 +619,16 @@ mod tests {
         let geo = geometry(window, sidebar, items.len(), active, metrics);
         let glyphs = Glyphs::pick(|c| renderer.has_glyph(c), 'x');
         let mut buf = vec![SENTINEL; WIN.0 * WIN.1];
-        draw(&mut renderer, &mut buf, WIN, &geo, items, hover, &glyphs);
+        draw(
+            &mut renderer,
+            &mut buf,
+            WIN,
+            &geo,
+            items,
+            hover,
+            &glyphs,
+            logos,
+        );
         Shot {
             buf,
             geo,
@@ -685,6 +722,67 @@ mod tests {
             0,
             "another icon took the brand colour"
         );
+    }
+
+    fn with_logo(tag: &str, pixel: [u8; 4]) -> Logos {
+        use crate::logo::tests::{rgba_png, scratch, write};
+        let dir = scratch(tag);
+        write(&dir, "codex.png", &rgba_png(64, pixel));
+        Logos::new(Some(dir), std::collections::BTreeMap::new())
+    }
+
+    fn running<'a>(icon: Icon) -> Item<'a> {
+        Item {
+            icon,
+            command: Some("codex --flag"),
+            ..item("HH", false, false)
+        }
+    }
+
+    #[test]
+    fn a_user_logo_replaces_whatever_the_ladder_picked() {
+        const GREEN: u32 = 0x0000_ff00;
+        let mut logos = with_logo("sidebar-replace", [0, 255, 0, 255]);
+        let items = [
+            running(Icon::Claude),
+            running(Icon::Command),
+            running(Icon::Agent(['C', 'x'])),
+        ];
+        let window = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
+        let s = shoot_logos(window, 20.0, rail(), &items, Hit::Content, &mut logos);
+        for i in 0..items.len() {
+            let cell = s.icon_cell(s.geo.rows[i]);
+            assert!(s.count(cell, |p| p == GREEN) > 8, "row {i} has no logo");
+            assert_eq!(
+                s.count(cell, |p| p != BACKGROUND && p != GREEN),
+                0,
+                "row {i} keeps ink of the built-in icon"
+            );
+        }
+    }
+
+    #[test]
+    fn a_translucent_logo_blends_against_the_row_it_sits_on() {
+        let mut logos = with_logo("sidebar-halo", [255, 255, 255, 128]);
+        let items = [running(Icon::Command)];
+        let window = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
+        let over = |bg: u32| -> u32 {
+            let mix = |shift: u32| {
+                let b = (bg >> shift) & 0xff;
+                (b + (0xff - b) * 128 / 255) << shift
+            };
+            mix(16) | mix(8) | mix(0)
+        };
+        let hovered = shoot_logos(window, 20.0, rail(), &items, Hit::Row(0), &mut logos);
+        let idle = shoot_logos(window, 20.0, rail(), &items, Hit::Content, &mut logos);
+        let cell = hovered.icon_cell(hovered.geo.rows[0]);
+        assert!(hovered.count(cell, |p| p == over(ROW_HOVER)) > 8);
+        assert_eq!(
+            hovered.count(cell, |p| p == over(BACKGROUND)),
+            0,
+            "blended against the wrong background: that is the dark halo"
+        );
+        assert!(idle.count(cell, |p| p == over(BACKGROUND)) > 8);
     }
 
     #[test]
