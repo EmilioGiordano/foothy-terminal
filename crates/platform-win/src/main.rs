@@ -12,6 +12,7 @@ mod process;
 mod prompt;
 mod sidebar;
 mod tabs;
+mod tooltip;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -147,6 +148,14 @@ fn hover_of(hit: Hit) -> Hit {
         Hit::Edge | Hit::Blank | Hit::Content => Hit::Content,
         painted => painted,
     }
+}
+
+fn tooltip_at(hover: Hit, collapsed: bool, since: Instant) -> Option<Instant> {
+    (collapsed && matches!(hover, Hit::Row(_))).then(|| since + tooltip::DELAY)
+}
+
+fn soonest(deadline: Instant, other: Option<Instant>) -> Instant {
+    other.map_or(deadline, |at| at.min(deadline))
 }
 
 fn side_cursor(hit: Hit) -> CursorIcon {
@@ -438,6 +447,8 @@ struct App {
     sidebar: Sidebar,
     side: Geometry,
     side_hover: Hit,
+    side_hover_at: Instant,
+    tip_shown: bool,
     side_glyphs: sidebar::Glyphs,
     resizing_sidebar: bool,
     home: Option<PathBuf>,
@@ -542,8 +553,7 @@ impl App {
         let close_glyph = pick(&CLOSE_GLYPHS, 'x');
         let focus_glyph = pick(&FOCUS_GLYPHS, '|');
 
-        let side_glyphs =
-            sidebar::Glyphs::pick(|c| renderer.has_glyph(c), close_glyph, focus_glyph);
+        let side_glyphs = sidebar::Glyphs::pick(|c| renderer.has_glyph(c), close_glyph);
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let start = std::env::current_dir().ok().or_else(|| home.clone());
         let tabs = Tabs::new(home.clone());
@@ -570,6 +580,8 @@ impl App {
             sidebar,
             side,
             side_hover: Hit::Content,
+            side_hover_at: Instant::now(),
+            tip_shown: false,
             side_glyphs,
             resizing_sidebar: false,
             home,
@@ -843,10 +855,44 @@ impl App {
 
     fn toggle_sidebar(&mut self) {
         self.sidebar.collapsed = !self.sidebar.collapsed;
+        self.side_hover_at = Instant::now();
+        self.tip_shown = false;
         self.state.sidebar_collapsed = Some(self.sidebar.collapsed);
         self.save_state(config_file::Field::SidebarCollapsed);
         self.relayout();
         self.redraw_soon();
+    }
+
+    /// The dwell clock restarts with the target: a tooltip must never be due
+    /// the moment the pointer reaches the next row.
+    fn set_side_hover(&mut self, hit: Hit) -> bool {
+        if self.side_hover == hit {
+            return false;
+        }
+        self.side_hover = hit;
+        self.side_hover_at = Instant::now();
+        self.tip_shown = false;
+        true
+    }
+
+    fn tooltip_tab(&self) -> Option<usize> {
+        match self.side_hover {
+            Hit::Row(tab) if self.tip_shown => Some(tab),
+            _ => None,
+        }
+    }
+
+    fn arm_tooltip(&mut self) -> Option<Instant> {
+        let due = tooltip_at(self.side_hover, self.sidebar.collapsed, self.side_hover_at)?;
+        if self.tip_shown {
+            return None;
+        }
+        if Instant::now() < due {
+            return Some(due);
+        }
+        self.tip_shown = true;
+        self.redraw_soon();
+        None
     }
 
     fn tab_action(&mut self, action: TabKey) {
@@ -894,7 +940,7 @@ impl App {
             side_metrics(&self.renderer),
         );
         if !self.selecting {
-            self.side_hover = hover_of(self.side_hit());
+            self.set_side_hover(hover_of(self.side_hit()));
         }
         let area = self.content();
         if area.w <= 0.0 || area.h <= 0.0 {
@@ -1488,6 +1534,7 @@ impl App {
             .unwrap_or_default();
         let close_glyph = self.close_glyph.to_string();
         let focus_glyph = self.focus_glyph;
+        let tip = self.tooltip_tab();
 
         let Some(surface) = self.surface.as_mut() else {
             return;
@@ -1612,15 +1659,29 @@ impl App {
                 .outline_area(&mut buffer, w, h, area, DROP_TINT, outline);
         }
 
+        let items = self.tabs.items(&self.panes);
         sidebar::draw(
             &mut self.renderer,
             &mut buffer,
             (w, h),
             &self.side,
-            &self.tabs.items(&self.panes),
+            &items,
             self.side_hover,
             &self.side_glyphs,
         );
+        if let Some(tab) = tip
+            && let Some(item) = items.get(tab)
+        {
+            tooltip::draw(
+                &mut self.renderer,
+                &mut buffer,
+                (w, h),
+                &self.side,
+                tab,
+                item,
+                &self.side_glyphs,
+            );
+        }
 
         if let Some(open) = self.open.as_ref()
             && let Some(list) = self.themes.as_ref()
@@ -1921,8 +1982,7 @@ impl ApplicationHandler for App {
                 } else {
                     self.side_hit()
                 };
-                if hover_of(side) != self.side_hover {
-                    self.side_hover = hover_of(side);
+                if self.set_side_hover(hover_of(side)) {
                     self.redraw_soon();
                 }
                 if side != Hit::Content {
@@ -2107,8 +2167,7 @@ impl ApplicationHandler for App {
                     || self.resizing_sidebar;
                 if !dragging {
                     self.mouse = (-1.0, -1.0);
-                    if self.side_hover != Hit::Content {
-                        self.side_hover = Hit::Content;
+                    if self.set_side_hover(Hit::Content) {
                         self.redraw_soon();
                     }
                 }
@@ -2125,6 +2184,8 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+
+        let tip = self.arm_tooltip();
 
         // A pane in its grace period needs one more visit even if the child has
         // gone quiet, or it would never be reaped.
@@ -2149,7 +2210,10 @@ impl ApplicationHandler for App {
         // With no blink nothing is scheduled: the loop sleeps until the next real
         // event, which is what keeps idle CPU at zero.
         let Some(period) = self.blink.filter(|_| self.focused) else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            event_loop.set_control_flow(match tip {
+                Some(at) => ControlFlow::WaitUntil(at),
+                None => ControlFlow::Wait,
+            });
             return;
         };
 
@@ -2159,9 +2223,15 @@ impl ApplicationHandler for App {
             if let Some(w) = self.window.as_ref() {
                 w.request_redraw();
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + period));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(soonest(
+                Instant::now() + period,
+                tip,
+            )));
         } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.blink_since + period));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(soonest(
+                self.blink_since + period,
+                tip,
+            )));
         }
     }
 }
@@ -2458,6 +2528,43 @@ mod tests {
         for painted in [Hit::Row(2), Hit::Close(2), Hit::NewTab, Hit::Toggle] {
             assert_eq!(hover_of(painted), painted);
         }
+    }
+
+    #[test]
+    fn a_tooltip_is_due_a_dwell_after_the_pointer_settles_on_a_rail_row() {
+        let now = Instant::now();
+        assert_eq!(
+            tooltip_at(Hit::Row(2), true, now),
+            Some(now + tooltip::DELAY)
+        );
+        assert!(
+            tooltip::DELAY >= Duration::from_millis(200),
+            "a tooltip that opens while the pointer crosses the rail is noise"
+        );
+        for elsewhere in [
+            Hit::Content,
+            Hit::Blank,
+            Hit::Edge,
+            Hit::NewTab,
+            Hit::Toggle,
+            Hit::Close(1),
+        ] {
+            assert_eq!(tooltip_at(elsewhere, true, now), None, "{elsewhere:?}");
+        }
+        assert_eq!(
+            tooltip_at(Hit::Row(0), false, now),
+            None,
+            "an expanded row already shows its title and path"
+        );
+
+        let later = now + Duration::from_secs(1);
+        assert_eq!(soonest(later, None), later);
+        assert_eq!(
+            soonest(later, Some(now)),
+            now,
+            "the tooltip wakes it sooner"
+        );
+        assert_eq!(soonest(now, Some(later)), now, "and never delays the blink");
     }
 
     #[test]

@@ -264,6 +264,26 @@ function global:prompt {
   $c['chevron'] + "${e}[0m" + ' ' + "${e}]133;B${e}\"
 }
 
+function global:__footCommandName($line) {
+  $n = ''
+  # A program under Program Files is quoted, and splitting on space would cut
+  # its path in half.
+  if ($line[0] -eq '"' -or $line[0] -eq "'") {
+    $j = $line.IndexOf($line[0], 1)
+    if ($j -gt 1) { $n = $line.Substring(1, $j - 1) }
+  } else {
+    $n = ($line -split '\s+', 2)[0]
+  }
+  if ($n.Length -lt 1 -or $n.Length -gt 64) { return '' }
+  # The name goes inside an OSC: a semicolon would read as another field, and
+  # a control character would end the sequence early. A quote would close the
+  # span the terminal reads back, and no Windows path may hold one.
+  if ($n -cnotmatch '^[^\u0000-\u001f\u007f-\u009f;"]+$') { return '' }
+  # A path with a space goes out quoted, or the terminal reads only up to it.
+  if ($n -match '\s') { return '"' + $n + '"' }
+  return $n
+}
+
 # The host reads every line through a function with this name when one exists,
 # so it is only ever wrapped: defined with nothing behind it, no line is read.
 try {
@@ -273,9 +293,14 @@ try {
     $global:__footReadLine = $f
     function global:PSConsoleHostReadLine {
       $l = & $global:__footReadLine
-      if ("$l".Trim()) {
+      $t = "$l".Trim()
+      if ($t) {
         $e = [char]27
-        try { [Console]::Write("${e}]133;C${e}\") } catch { }
+        $m = "${e}]133;C"
+        $n = ''
+        try { $n = __footCommandName $t } catch { }
+        if ($n) { $m += ";cmd=$n" }
+        try { [Console]::Write("$m${e}\") } catch { }
       }
       $l
     }
@@ -666,6 +691,23 @@ mod tests {
                 .collect()
         }
 
+        /// The name each start mark carried, empty where it carried none.
+        fn started(&self) -> Vec<String> {
+            let head = b"\x1b]133;C".len();
+            self.at("C")
+                .into_iter()
+                .map(|at| {
+                    let rest = &self.raw[at + head..];
+                    let end = rest
+                        .windows(2)
+                        .position(|w| w == b"\x1b\\")
+                        .expect("an unterminated start mark");
+                    let body = String::from_utf8_lossy(&rest[..end]).into_owned();
+                    body.strip_prefix(";cmd=").unwrap_or("").to_string()
+                })
+                .collect()
+        }
+
         fn enter(&mut self, line: &str) {
             self.pty.write(format!("{line}\r").as_bytes()).unwrap();
         }
@@ -696,6 +738,11 @@ mod tests {
         s.enter("Start-Sleep -Milliseconds 700; cmd /c exit 3");
         s.wait("the command to start", |s| s.shell().0 == Running);
         assert_eq!(s.at("C").len(), 1);
+        assert_eq!(
+            s.term.command_name(),
+            Some("Start-Sleep"),
+            "the start mark must name what is running"
+        );
         assert_eq!(s.at("D").len(), 0, "it has not finished yet");
         s.wait("the second prompt", |s| s.at("B").len() == 2);
         assert_eq!(s.shell(), (Idle, Some(3)));
@@ -720,6 +767,29 @@ mod tests {
         assert_eq!(s.at("C").len(), 3, "an empty line runs nothing");
         assert_eq!(s.at("D").len(), 4);
         assert_eq!(s.at("A").len(), 5);
+        assert_eq!(s.term.command_name(), None, "the prompt is back");
+
+        s.enter(r"'C:\Windows\System32\cmd.exe'");
+        s.wait("the sixth prompt", |s| s.at("B").len() == 6);
+
+        s.enter(r"'C:\Program Files\nope-4471.exe' --flag");
+        s.wait("the seventh prompt", |s| s.at("B").len() == 7);
+        assert_eq!(
+            s.started(),
+            [
+                "Start-Sleep",
+                "Start-Sleep",
+                "cmd",
+                r"C:\Windows\System32\cmd.exe",
+                r#""C:\Program Files\nope-4471.exe""#
+            ],
+            "the first token only, and a path with a space goes out quoted whole"
+        );
+        assert_eq!(
+            layout::icon::command_name(s.started().last().expect("a start mark")),
+            "nope-4471",
+            "and the icon reads the program out of it"
+        );
 
         s.enter("exit");
         s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
@@ -738,6 +808,11 @@ mod tests {
         assert!(s.term.screen_text().contains("\nplain-6203"));
         assert_eq!(s.shell(), (Idle, Some(3)));
         assert_eq!(s.at("C").len(), 0, "nothing reports the start here");
+        assert_eq!(
+            s.term.command_name(),
+            None,
+            "no start mark, so no command name, and the rest still works"
+        );
 
         s.enter("exit");
         s.wait("the shell to exit", |s| s.pty.child_exited().is_some());

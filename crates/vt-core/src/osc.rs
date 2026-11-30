@@ -31,8 +31,8 @@ impl Scanner {
         self.host = host.map(str::to_string);
     }
 
-    pub fn marks(&self) -> Marks {
-        self.marks
+    pub fn marks(&self) -> &Marks {
+        &self.marks
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Option<PathBuf> {
@@ -127,7 +127,7 @@ fn percent_decoded(text: &[u8]) -> Vec<u8> {
     out
 }
 
-fn is_format(c: char) -> bool {
+pub(crate) fn is_format(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
@@ -438,6 +438,10 @@ mod tests {
         (s.marks().state, s.marks().last_exit)
     }
 
+    fn name(s: &Scanner) -> Option<String> {
+        s.marks().command.clone()
+    }
+
     #[test]
     fn a_command_mark_moves_the_state_with_either_terminator() {
         let mut s = scanner();
@@ -470,6 +474,15 @@ mod tests {
             s.feed(&[byte]);
         }
         assert_eq!(shell(&s), (Running, None), "one byte per read");
+
+        let named = mark("C;cmd=claude");
+        for cut in 1..named.len() {
+            let mut s = scanner();
+            s.feed(&named[..cut]);
+            assert_eq!(name(&s), None, "cut at {cut}: too early");
+            s.feed(&named[cut..]);
+            assert_eq!(name(&s).as_deref(), Some("claude"), "cut at {cut}");
+        }
     }
 
     #[test]
@@ -530,6 +543,8 @@ mod tests {
         assert_eq!(shell(&s), (Idle, None), "CAN");
         s.feed(b"\x1b]133;C\x1a\x1b\\");
         assert_eq!(shell(&s), (Idle, None), "SUB");
+        s.feed(b"\x1b]133;C;cmd=ls\x18\x07");
+        assert_eq!((shell(&s), name(&s)), ((Idle, None), None), "a cut name");
         s.feed(b"\x1b]133;C");
         assert_eq!(shell(&s), (Idle, None), "no terminator yet");
         s.feed(b"\x1b]133;D;9\x07");
@@ -556,6 +571,14 @@ mod tests {
         s.feed(&mark(&format!("{fits}a")));
         assert_eq!(shell(&s), (Idle, Some(1)), "one byte over");
 
+        let huge = format!("C;cmd={}", "a".repeat(MAX_PAYLOAD));
+        s.feed(&mark(&huge));
+        assert_eq!(
+            (shell(&s), name(&s)),
+            ((Idle, Some(1)), None),
+            "an oversized mark never starts a command, named or not"
+        );
+
         s.feed(b"\x1b]133;D;");
         for _ in 0..256 {
             s.feed(&[b'9'; 4096]);
@@ -570,9 +593,12 @@ mod tests {
 
     #[test]
     fn hostile_marks_never_panic_and_leave_the_scanner_usable() {
-        const PIECES: [&[u8]; 20] = [
+        const PIECES: [&[u8]; 23] = [
             b"\x1b]133;",
             b"\x1b]133;C",
+            b"\x1b]133;C;cmd=",
+            b"cmd=",
+            b"cmd=\x1b]133;C",
             b"\x1b]133;D;",
             b"\x1b]",
             b"\x1b",
@@ -614,6 +640,11 @@ mod tests {
             s.feed(chunk);
             flips += (shell(&s).0 != before.0) as usize;
             codes += (shell(&s).1 != before.1) as usize;
+            if let Some(got) = name(&s) {
+                assert!(got.len() <= 128, "{got:?}");
+                assert!(!got.chars().any(char::is_control), "{got:?}");
+                assert_eq!(shell(&s).0, Running, "a name with nothing running");
+            }
             assert!(s.payload.len() <= MAX_PAYLOAD);
         }
         assert!(flips >= 100, "the stream must hold real marks: {flips}");
@@ -623,5 +654,7 @@ mod tests {
         assert_eq!(shell(&s).0, Running);
         s.feed(&mark("D;4"));
         assert_eq!(shell(&s), (Idle, Some(4)));
+        s.feed(&mark("C;cmd=claude"));
+        assert_eq!(name(&s).as_deref(), Some("claude"));
     }
 }

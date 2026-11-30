@@ -38,6 +38,7 @@ fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 mod builtin;
+pub mod icons;
 
 /// Codepoints the renderer draws itself when the font lacks them. Callers
 /// choosing glyphs can rely on these being drawable whatever font is loaded.
@@ -161,6 +162,8 @@ pub struct Renderer {
     line_thickness: usize,
     palette: [u32; 256],
     glyphs: HashMap<u32, Glyph>,
+    masks: HashMap<(icons::Mask, usize, usize), Vec<u8>>,
+    small: HashMap<(char, u32), Glyph>,
     pad: usize,
     fg: u32,
     bg: u32,
@@ -194,6 +197,8 @@ impl Renderer {
             line_thickness,
             palette: *palette,
             glyphs: HashMap::new(),
+            masks: HashMap::new(),
+            small: HashMap::new(),
             pad: 0,
             fg: DEFAULT_FG,
             bg: DEFAULT_BG,
@@ -278,6 +283,119 @@ impl Renderer {
             pen += self.cell_w;
         }
         pen
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_mask(
+        &mut self,
+        buf: &mut [u32],
+        width: usize,
+        height: usize,
+        area: (usize, usize, usize, usize),
+        mask: icons::Mask,
+        fg: u32,
+        bg: u32,
+    ) {
+        let (x0, y0, w, h) = area;
+        let coverage = match self.masks.entry((mask, w, h)) {
+            Entry::Occupied(hit) => hit.into_mut(),
+            Entry::Vacant(slot) => match icons::coverage(mask, w, h) {
+                Some(c) => slot.insert(c),
+                None => return,
+            },
+        };
+        for y in 0..h.min(height.saturating_sub(y0)) {
+            for x in 0..w.min(width.saturating_sub(x0)) {
+                let a = coverage[y * w + x];
+                if a > 0 {
+                    buf[(y0 + y) * width + x0 + x] = blend(bg, fg, a);
+                }
+            }
+        }
+    }
+
+    /// Centred in `area` and never drawn outside it: what will not fit at the
+    /// smallest size is clipped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_fitted(
+        &mut self,
+        buf: &mut [u32],
+        width: usize,
+        height: usize,
+        area: (usize, usize, usize, usize),
+        text: &str,
+        fg: u32,
+        bg: u32,
+    ) {
+        let (x0, y0, w, h) = area;
+        let count = text.chars().count();
+        if count == 0 || w == 0 || h == 0 {
+            return;
+        }
+        let px = self.fitted_px(w, h, count);
+        let (ascent, descent) = self
+            .font
+            .horizontal_line_metrics(px)
+            .map_or((px, 0.0), |m| (m.ascent, m.descent));
+        let advance: f32 = text
+            .chars()
+            .map(|c| self.font.metrics(c, px).advance_width)
+            .sum();
+        let pen = x0 as f32 + ((w as f32 - advance) / 2.0).max(0.0);
+        let baseline = y0 as f32 + (h as f32 - (ascent - descent)) / 2.0 + ascent;
+
+        let mut pen = pen;
+        for c in text.chars() {
+            let advance = self.font.metrics(c, px).advance_width;
+            let g = self.small_glyph(c, px);
+            for gy in 0..g.height {
+                let y = baseline as i32 - g.top + gy as i32;
+                if y < y0 as i32 || y >= (y0 + h).min(height) as i32 {
+                    continue;
+                }
+                for gx in 0..g.width {
+                    let x = pen as i32 + g.left + gx as i32;
+                    if x < x0 as i32 || x >= (x0 + w).min(width) as i32 {
+                        continue;
+                    }
+                    let a = g.coverage[gy * g.width + gx];
+                    if a > 0 {
+                        buf[y as usize * width + x as usize] = blend(bg, fg, a);
+                    }
+                }
+            }
+            pen += advance;
+        }
+    }
+
+    /// The largest size whose line box and whose `count` advances both fit.
+    fn fitted_px(&self, w: usize, h: usize, count: usize) -> f32 {
+        let probe = sane_px(h as f32);
+        let advance = self.font.metrics('M', probe).advance_width.max(0.01);
+        let line = self
+            .font
+            .horizontal_line_metrics(probe)
+            .map_or(probe, |m| (m.ascent - m.descent).max(0.01));
+        let by_height = probe * h as f32 / line;
+        let by_width = probe * w as f32 / (count as f32 * advance);
+        sane_px(by_height.min(by_width).min(probe))
+    }
+
+    fn small_glyph(&mut self, c: char, px: f32) -> &Glyph {
+        let font = &self.font;
+        match self.small.entry((c, px.to_bits())) {
+            Entry::Occupied(hit) => hit.into_mut(),
+            Entry::Vacant(slot) => {
+                let (m, coverage) = font.rasterize(c, px);
+                slot.insert(Glyph {
+                    width: m.width,
+                    height: m.height,
+                    left: m.xmin,
+                    top: m.height as i32 + m.ymin,
+                    coverage,
+                })
+            }
+        }
     }
 
     pub fn tint_area(
@@ -1162,6 +1280,121 @@ mod tests {
         let (ax, ay, aw, ah) = area;
         let painted = (ay..ay + ah).any(|y| (ax..ax + aw).any(|x| buf[y * w + x] != DEFAULT_BG));
         assert!(painted, "nothing was drawn inside the area");
+    }
+
+    const SENTINEL: u32 = 0x0012_3456;
+
+    #[test]
+    fn a_mask_is_inked_inside_its_area_and_nowhere_else() {
+        let mut r = renderer();
+        let (cw, ch) = r.cell_size();
+        let (w, h) = (cw * 8, ch * 3);
+        let area = (cw, ch, 2 * cw, ch);
+        for mask in [
+            icons::Mask::Claude,
+            icons::Mask::Command,
+            icons::Mask::Repo,
+            icons::Mask::Home,
+            icons::Mask::Folder,
+            icons::Mask::Agent,
+        ] {
+            let mut buf = vec![SENTINEL; w * h];
+            r.draw_mask(&mut buf, w, h, area, mask, DEFAULT_FG, DEFAULT_BG);
+            let (ax, ay, aw, ah) = area;
+            let inside =
+                |x: usize, y: usize| (ax..ax + aw).contains(&x) && (ay..ay + ah).contains(&y);
+            let mut ink = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    let p = buf[y * w + x];
+                    if p == SENTINEL {
+                        continue;
+                    }
+                    assert!(inside(x, y), "{mask:?} painted {x},{y}");
+                    ink += 1;
+                }
+            }
+            assert!(ink > 16, "{mask:?} drew almost nothing: {ink} px");
+            let solid = (ay..ay + ah)
+                .flat_map(|y| (ax..ax + aw).map(move |x| (x, y)))
+                .filter(|(x, y)| buf[y * w + x] >> 16 >= 0x90)
+                .count();
+            assert!(solid > 4, "{mask:?} is a haze with no stroke in it");
+        }
+    }
+
+    #[test]
+    fn a_mask_that_runs_off_the_buffer_is_clipped_rather_than_wrapped() {
+        let mut r = renderer();
+        let (cw, ch) = r.cell_size();
+        let (w, h) = (cw * 4, ch * 2);
+        let mut buf = vec![SENTINEL; w * h];
+        let area = (w - cw, h - ch / 2, 2 * cw, ch);
+        r.draw_mask(&mut buf, w, h, area, icons::Mask::Agent, DEFAULT_FG, 0);
+        for y in 0..h {
+            for x in 0..w {
+                if buf[y * w + x] != SENTINEL {
+                    assert!(x >= area.0 && y >= area.1, "wrapped to {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_text_shrinks_to_its_box_and_stays_inside_it() {
+        let mut r = renderer();
+        let (cw, ch) = r.cell_size();
+        let (w, h) = (cw * 8, ch * 3);
+        let ink = |buf: &[u32]| {
+            let mut out = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    if buf[y * w + x] != SENTINEL {
+                        out.push((x, y));
+                    }
+                }
+            }
+            out
+        };
+        let inside = |ink: &[(usize, usize)], area: (usize, usize, usize, usize)| {
+            let (ax, ay, aw, ah) = area;
+            for (x, y) in ink {
+                assert!(
+                    (ax..ax + aw).contains(x) && (ay..ay + ah).contains(y),
+                    "fitted text painted {x},{y} outside {area:?}"
+                );
+            }
+        };
+
+        // Two letters in a box two cells wide: at the cell font they would
+        // need every pixel of it, leaving none for the box drawn around them.
+        let area = (cw, ch, 2 * cw - 6, ch);
+        let mut buf = vec![SENTINEL; w * h];
+        r.draw_fitted(&mut buf, w, h, area, "Cx", DEFAULT_FG, DEFAULT_BG);
+        let drawn = ink(&buf);
+        assert!(drawn.len() > 8, "nothing was drawn: {drawn:?}");
+        inside(&drawn, area);
+        let px = r.fitted_px(area.2, area.3, 2);
+        assert!(
+            px < r.font_size(),
+            "{px} is not smaller than the cell font {}",
+            r.font_size()
+        );
+        assert!(px >= MIN_FONT_PX, "{px}");
+
+        let half = area.0 + area.2 / 2;
+        let left = drawn.iter().filter(|(x, _)| *x < half).count();
+        assert!(
+            left > 0 && left < drawn.len(),
+            "only one of the two letters is drawn"
+        );
+
+        // Smaller than the smallest font: what cannot be shrunk is clipped.
+        let tiny = (cw, ch, 4, 5);
+        let mut buf = vec![SENTINEL; w * h];
+        r.draw_fitted(&mut buf, w, h, tiny, "Cx", DEFAULT_FG, DEFAULT_BG);
+        assert_eq!(r.fitted_px(tiny.2, tiny.3, 2), MIN_FONT_PX);
+        inside(&ink(&buf), tiny);
     }
 
     #[test]
