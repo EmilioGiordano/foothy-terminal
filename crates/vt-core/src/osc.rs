@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use crate::shell::Marks;
+
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
 const CAN: u8 = 0x18;
@@ -21,11 +23,16 @@ pub(crate) struct Scanner {
     payload: Vec<u8>,
     overflowed: bool,
     host: Option<String>,
+    marks: Marks,
 }
 
 impl Scanner {
     pub fn set_host(&mut self, host: Option<&str>) {
         self.host = host.map(str::to_string);
+    }
+
+    pub fn marks(&self) -> Marks {
+        self.marks
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Option<PathBuf> {
@@ -76,8 +83,12 @@ impl Scanner {
         latest
     }
 
-    fn report(&self) -> Option<PathBuf> {
+    fn report(&mut self) -> Option<PathBuf> {
         if self.overflowed {
+            return None;
+        }
+        if let Some(mark) = self.payload.strip_prefix(b"133;") {
+            self.marks.apply(mark);
             return None;
         }
         decode(self.payload.strip_prefix(b"7;")?, self.host.as_deref())

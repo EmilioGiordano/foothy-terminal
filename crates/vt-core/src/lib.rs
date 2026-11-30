@@ -12,6 +12,7 @@ use alacritty_terminal::vte::ansi::Processor;
 
 mod osc;
 pub mod pty;
+mod shell;
 
 pub use alacritty_terminal::event::Event as TermEvent;
 pub use alacritty_terminal::grid::Scroll;
@@ -19,6 +20,7 @@ pub use alacritty_terminal::index::Side;
 pub use alacritty_terminal::selection::{SelectionRange, SelectionType};
 pub use alacritty_terminal::term::{MIN_COLUMNS, MIN_SCREEN_LINES};
 pub use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
+pub use shell::CommandState;
 
 #[derive(Clone)]
 pub struct EventSink(Sender<Event>);
@@ -112,8 +114,8 @@ impl Terminal {
         }
     }
 
-    // The parser drops OSC 7 (vte 0.15 `ansi.rs`, `osc_dispatch`), so the
-    // scanner has to see the bytes itself.
+    // The parser drops OSC 7 and OSC 133 (vte 0.15 `ansi.rs`, `osc_dispatch`),
+    // so the scanner has to see the bytes itself.
     pub fn feed(&mut self, bytes: &[u8]) {
         if let Some(dir) = self.osc.feed(bytes) {
             self.reported_cwd = Some(dir);
@@ -127,6 +129,14 @@ impl Terminal {
 
     pub fn take_cwd(&mut self) -> Option<PathBuf> {
         self.reported_cwd.take()
+    }
+
+    pub fn command_state(&self) -> CommandState {
+        self.osc.marks().state
+    }
+
+    pub fn last_exit(&self) -> Option<i32> {
+        self.osc.marks().last_exit
     }
 
     fn pump(&mut self) {
