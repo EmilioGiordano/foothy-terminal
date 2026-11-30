@@ -276,8 +276,11 @@ function global:__footCommandName($line) {
   }
   if ($n.Length -lt 1 -or $n.Length -gt 64) { return '' }
   # The name goes inside an OSC: a semicolon would read as another field, and
-  # a control character would end the sequence early.
-  if ($n -cnotmatch '^[^\u0000-\u001f\u007f-\u009f;]+$') { return '' }
+  # a control character would end the sequence early. A quote would close the
+  # span the terminal reads back, and no Windows path may hold one.
+  if ($n -cnotmatch '^[^\u0000-\u001f\u007f-\u009f;"]+$') { return '' }
+  # A path with a space goes out quoted, or the terminal reads only up to it.
+  if ($n -match '\s') { return '"' + $n + '"' }
   return $n
 }
 
@@ -769,18 +772,26 @@ mod tests {
         assert_eq!(s.at("A").len(), 5);
         assert_eq!(s.term.command_name(), None, "the prompt is back");
 
-        let quoted = r"'C:\Windows\System32\cmd.exe'";
-        s.enter(quoted);
+        s.enter(r"'C:\Windows\System32\cmd.exe'");
         s.wait("the sixth prompt", |s| s.at("B").len() == 6);
+
+        s.enter(r"'C:\Program Files\nope-4471.exe' --flag");
+        s.wait("the seventh prompt", |s| s.at("B").len() == 7);
         assert_eq!(
             s.started(),
             [
                 "Start-Sleep",
                 "Start-Sleep",
                 "cmd",
-                r"C:\Windows\System32\cmd.exe"
+                r"C:\Windows\System32\cmd.exe",
+                r#""C:\Program Files\nope-4471.exe""#
             ],
-            "only the first token, and a quoted path is not cut at its space"
+            "the first token only, and a path with a space goes out quoted whole"
+        );
+        assert_eq!(
+            layout::icon::command_name(s.started().last().expect("a start mark")),
+            "nope-4471",
+            "and the icon reads the program out of it"
         );
 
         s.enter("exit");
