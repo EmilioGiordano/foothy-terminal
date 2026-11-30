@@ -326,6 +326,15 @@ impl Panes {
             .collect()
     }
 
+    pub fn focused_pid(&self) -> Option<u32> {
+        let pane = self.focused()?;
+        let pty = pane.pty.as_ref()?;
+        if pty.child_exited().is_some() {
+            return None;
+        }
+        pty.process_id()
+    }
+
     /// Splits the focused pane towards `zone` and focuses the new one.
     pub fn split(&mut self, zone: DropZone) -> Option<PaneId> {
         let new = self.tree.split_towards(self.focus, zone)?;
