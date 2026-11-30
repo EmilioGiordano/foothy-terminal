@@ -165,6 +165,7 @@ pub struct Pumped {
     pub visible: bool,
     pub flagged: bool,
     pub more: bool,
+    pub moved: bool,
 }
 
 pub struct Reaped {
@@ -447,10 +448,12 @@ impl Tabs {
             visible: front.read,
             flagged: false,
             more: front.more,
+            moved: front.moved,
         };
         for (id, panes) in &mut self.background {
             let back = panes.pump(now);
             out.more |= back.more;
+            out.moved |= back.moved;
             if back.read
                 && let Some(meta) = self.meta.get_mut(id)
                 && !meta.activity

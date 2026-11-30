@@ -270,6 +270,7 @@ fn tab_menu_row(hit: Hit) -> Option<usize> {
 }
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const CWD_SAVE_FLOOR: Duration = Duration::from_secs(1);
 const TAB_SCROLL_EVERY: Duration = Duration::from_millis(150);
 
 fn is_double_click(last: Option<(Instant, usize)>, now: Instant, row: usize) -> bool {
@@ -297,6 +298,12 @@ fn warning_for(risk: Risk, text: &str) -> Option<String> {
             preview(text)
         )),
     }
+}
+
+// A pane that reports a different directory on every line would otherwise
+// write the session at the output's rate (docs/02 §3: bounded work per turn).
+fn cwd_save_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= CWD_SAVE_FLOOR)
 }
 
 fn translate(key: &WKey, text: Option<&str>) -> Option<Key> {
@@ -466,6 +473,7 @@ struct App {
     dividers: Vec<Divider>,
     dragging: Option<DividerId>,
     divider_moved: bool,
+    last_cwd_save: Option<Instant>,
     moving: Option<PaneId>,
     preview: Option<DropPreview>,
     last_frame: Instant,
@@ -625,6 +633,7 @@ impl App {
             dividers: Vec::new(),
             dragging: None,
             divider_moved: false,
+            last_cwd_save: None,
             moving: None,
             preview: None,
             last_frame: Instant::now(),
@@ -700,13 +709,19 @@ impl App {
     }
 
     fn pump(&mut self) {
-        let pumped = self.tabs.pump(&mut self.panes, Instant::now());
+        let now = Instant::now();
+        let pumped = self.tabs.pump(&mut self.panes, now);
         // A hidden tab repaints once, to show its dot, and never again for the
         // output that follows.
         if pumped.visible || pumped.flagged {
             self.dirty = true;
         }
         self.reap_ending();
+
+        if pumped.moved && cwd_save_due(self.last_cwd_save, now) {
+            self.last_cwd_save = Some(now);
+            self.save_session();
+        }
 
         // Work is capped per turn, so the leftovers have to be claimed here: the
         // waker only fires for new bytes.
@@ -2510,6 +2525,18 @@ mod tests {
         alt: false,
         shift: false,
     };
+
+    #[test]
+    fn a_directory_change_saves_at_most_once_per_floor() {
+        let start = Instant::now();
+        assert!(
+            cwd_save_due(None, start),
+            "the first move of the session has nothing to wait for"
+        );
+        assert!(!cwd_save_due(Some(start), start + CWD_SAVE_FLOOR / 2));
+        assert!(cwd_save_due(Some(start), start + CWD_SAVE_FLOOR));
+        assert!(cwd_save_due(Some(start), start + CWD_SAVE_FLOOR * 3));
+    }
 
     fn ch(text: &str) -> WKey {
         WKey::Character(text.into())
