@@ -41,7 +41,6 @@ use winit::window::{CursorIcon, Window, WindowId};
 const FONT_PATH: &str = r"C:\Windows\Fonts\CascadiaMono.ttf";
 const LINES_PER_NOTCH: i32 = 3;
 
-const DROP_TINT: u32 = 0x004e_9ad6;
 const DROP_ALPHA: u8 = 110;
 const PREVIEW_FADE: Duration = Duration::from_millis(90);
 const PREVIEW_GLIDE: Duration = Duration::from_millis(90);
@@ -480,6 +479,7 @@ struct App {
     blink_since: Instant,
     /// The look currently painted, which a preview replaces and Esc restores.
     cfg: config::Config,
+    chrome: config::ChromeColors,
     /// state.ini and foothy.ini without a theme under them: a preview composes
     /// from this, so the user's own colours stay on top of the candidate.
     files: config::Partial,
@@ -631,6 +631,7 @@ impl App {
             blink: None,
             blink_on: true,
             blink_since: Instant::now(),
+            chrome: config::chrome_colors(&cfg.colors),
             cfg,
             files: loaded.files,
             pins: loaded.pins,
@@ -1222,6 +1223,7 @@ impl App {
     }
 
     fn apply_look(&mut self, cfg: &config::Config) {
+        self.chrome = config::chrome_colors(&cfg.colors);
         self.renderer
             .set_colors(cfg.colors.foreground, cfg.colors.background);
         self.renderer.set_palette(&cfg.colors.palette);
@@ -1638,7 +1640,7 @@ impl App {
             .unwrap_or_default();
         let close_glyph = self.close_glyph.to_string();
         let focus_glyph = self.focus_glyph;
-        let chrome = config::chrome_colors(&self.cfg.colors);
+        let chrome = self.chrome;
         let tab_drag = self.tab_drag_view().map(|(shown, _)| shown);
         let tip = if tab_drag.is_some() {
             None
@@ -1718,9 +1720,9 @@ impl App {
                 rect.h.round().max(0.0) as usize,
             );
             self.renderer
-                .tint_area(&mut buffer, w, h, area, DROP_TINT, alpha);
+                .tint_area(&mut buffer, w, h, area, chrome.accent, alpha);
             self.renderer
-                .outline_area(&mut buffer, w, h, area, DROP_TINT, outline);
+                .outline_area(&mut buffer, w, h, area, chrome.accent, outline);
         }
 
         let items = self.tabs.items(&self.panes);
