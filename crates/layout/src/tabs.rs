@@ -352,6 +352,13 @@ impl Geometry {
         Some(Rect::new(first.x, y, first.w, first.h))
     }
 
+    pub fn grab(&self, tab: TabId, x: f32, y: f32) -> Option<Drag> {
+        match self.hit(x, y) {
+            Hit::Row(index) => Some(Drag::new(tab, (x, y), self.row(index)?)),
+            _ => None,
+        }
+    }
+
     pub fn edge_scroll(&self, top: f32, tabs: usize) -> Option<usize> {
         let (first, last) = (self.rows.first()?, self.rows.last()?);
         if top < first.y {
@@ -1067,6 +1074,53 @@ mod tests {
         let fits = geometry(WINDOW, Sidebar::default(), 3, 0, METRICS);
         assert_eq!(fits.edge_scroll(-90.0, 3), None);
         assert_eq!(fits.edge_scroll(9000.0, 3), None);
+    }
+
+    #[test]
+    fn only_a_press_on_the_body_of_a_row_can_become_a_drag() {
+        let g = geometry(WINDOW, Sidebar::default(), 3, 0, METRICS);
+        let row = g.rows[1];
+        let (x, y) = (row.x + 20.0, row.y + 12.0);
+        let grabbed = g.grab(7, x, y).expect("a press on a row");
+        assert_eq!(grabbed, Drag::new(7, (x, y), row));
+        assert_eq!(grabbed.top(y), row.y, "held by the point that was pressed");
+        assert!(!grabbed.is_moving());
+
+        let edge = g.edge.unwrap();
+        for (what, at) in [
+            ("the close button", centre(g.close(row))),
+            ("New tab", centre(g.new_tab)),
+            ("the toggle", centre(g.toggle)),
+            ("the edge", (edge.x + 1.0, row.y + 30.0)),
+            ("the gap between rows", (x, row.bottom() + 1.0)),
+            ("the padding", (2.0, y)),
+            ("the terminal", (600.0, y)),
+        ] {
+            assert_eq!(g.grab(7, at.0, at.1), None, "{what}");
+        }
+        assert_eq!(g.hit(edge.x + 1.0, row.y + 30.0), Hit::Edge);
+
+        let squares = geometry(WINDOW, rail(), 3, 0, METRICS);
+        let (x, y) = centre(squares.rows[2]);
+        assert_eq!(
+            squares.grab(4, x, y),
+            Some(Drag::new(4, (x, y), squares.rows[2]))
+        );
+        assert_eq!(
+            squares.grab(4, centre(squares.new_tab).0, centre(squares.new_tab).1),
+            None
+        );
+        assert_eq!(
+            squares.grab(4, centre(squares.toggle).0, centre(squares.toggle).1),
+            None
+        );
+
+        let past_the_fold = overflowing(9);
+        let (x, y) = centre(past_the_fold.rows[0]);
+        assert_eq!(
+            past_the_fold.grab(6, x - 20.0, y),
+            Some(Drag::new(6, (x - 20.0, y), past_the_fold.rows[0]))
+        );
     }
 
     #[test]
