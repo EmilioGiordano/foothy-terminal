@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum App {
     Claude,
     Antigravity,
@@ -6,8 +6,20 @@ pub enum App {
     Cursor,
     Codex,
     Gemini,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Place {
+    Repo,
+    Home,
     #[default]
-    Shell,
+    Folder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Cli(App),
+    Shell(Place),
 }
 
 impl App {
@@ -28,12 +40,12 @@ impl App {
         })
     }
 
-    pub fn pick(descendants: &[(usize, String)]) -> Self {
+    pub fn pick(descendants: &[(usize, String)]) -> Option<Self> {
         descendants
             .iter()
             .filter_map(|(depth, exe)| Self::from_exe(exe).map(|app| (*depth, app)))
             .max_by_key(|(depth, _)| *depth)
-            .map_or(Self::Shell, |(_, app)| app)
+            .map(|(_, app)| app)
     }
 }
 
@@ -65,14 +77,14 @@ mod tests {
     #[test]
     fn the_deepest_known_descendant_wins_over_the_shell_and_its_tools() {
         let tree = names(&[(1, "claude.exe"), (2, "git.exe"), (2, "node.exe")]);
-        assert_eq!(App::pick(&tree), App::Claude);
+        assert_eq!(App::pick(&tree), Some(App::Claude));
         let nested = names(&[(1, "node.exe"), (2, "opencode.exe")]);
-        assert_eq!(App::pick(&nested), App::OpenCode);
+        assert_eq!(App::pick(&nested), Some(App::OpenCode));
     }
 
     #[test]
-    fn a_plain_shell_without_a_known_cli_is_the_shell() {
-        assert_eq!(App::pick(&names(&[(1, "git.exe")])), App::Shell);
-        assert_eq!(App::pick(&[]), App::Shell);
+    fn a_plain_shell_without_a_known_cli_is_recognised_as_no_cli_at_all() {
+        assert_eq!(App::pick(&names(&[(1, "git.exe")])), None);
+        assert_eq!(App::pick(&[]), None);
     }
 }

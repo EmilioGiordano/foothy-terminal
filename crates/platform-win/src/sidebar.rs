@@ -2,7 +2,7 @@ use layout::Rect;
 use layout::tabs::{Geometry, Hit, INSET};
 use render::Renderer;
 
-use crate::apps::App;
+use crate::apps::{App, Icon, Place};
 use crate::{CLOSE_HOVER, DIVIDER_COLOR};
 
 pub const BACKGROUND: u32 = 0x001a_2f38;
@@ -31,18 +31,20 @@ pub struct Item<'a> {
     pub active: bool,
     pub activity: bool,
     pub cursor: Option<usize>,
-    pub app: App,
+    pub icon: Icon,
 }
 
-pub fn app_color(app: App) -> u32 {
-    match app {
-        App::Claude => 0x00d9_7757,
-        App::Antigravity => 0x008a_b4f8,
-        App::OpenCode => 0x00e8_e8e8,
-        App::Cursor => 0x00ff_ffff,
-        App::Codex => 0x0010_a37f,
-        App::Gemini => 0x00b3_88ff,
-        App::Shell => BUTTON_TEXT,
+pub fn icon_color(icon: Icon) -> u32 {
+    match icon {
+        Icon::Cli(App::Claude) => 0x00d9_7757,
+        Icon::Cli(App::Antigravity) => 0x008a_b4f8,
+        Icon::Cli(App::OpenCode) => 0x00e8_e8e8,
+        Icon::Cli(App::Cursor) => 0x00ff_ffff,
+        Icon::Cli(App::Codex) => 0x0010_a37f,
+        Icon::Cli(App::Gemini) => 0x00b3_88ff,
+        Icon::Shell(Place::Repo) => 0x0089_c379,
+        Icon::Shell(Place::Home) => 0x0061_afef,
+        Icon::Shell(Place::Folder) => BUTTON_TEXT,
     }
 }
 
@@ -59,19 +61,23 @@ pub struct Glyphs {
     pub cursor: char,
     pub codex: char,
     pub gemini: char,
-    pub shell: char,
+    pub repo: char,
+    pub home: char,
+    pub folder: char,
 }
 
 impl Glyphs {
-    pub fn app(&self, app: App) -> char {
-        match app {
-            App::Claude => self.claude,
-            App::Antigravity => self.antigravity,
-            App::OpenCode => self.opencode,
-            App::Cursor => self.cursor,
-            App::Codex => self.codex,
-            App::Gemini => self.gemini,
-            App::Shell => self.shell,
+    pub fn icon(&self, icon: Icon) -> char {
+        match icon {
+            Icon::Cli(App::Claude) => self.claude,
+            Icon::Cli(App::Antigravity) => self.antigravity,
+            Icon::Cli(App::OpenCode) => self.opencode,
+            Icon::Cli(App::Cursor) => self.cursor,
+            Icon::Cli(App::Codex) => self.codex,
+            Icon::Cli(App::Gemini) => self.gemini,
+            Icon::Shell(Place::Repo) => self.repo,
+            Icon::Shell(Place::Home) => self.home,
+            Icon::Shell(Place::Folder) => self.folder,
         }
     }
 }
@@ -97,7 +103,11 @@ impl Glyphs {
             cursor: 'C',
             codex: first(['⬡', '@']),
             gemini: first(['✦', '+']),
-            shell: '>',
+            // The branch and the folder are the chip's own Nerd Font
+            // codepoints, which `render::builtin` draws when the font has none.
+            repo: first(['\u{e0a0}', 'Y']),
+            home: first(['⌂', '~']),
+            folder: first(['\u{f07b}', '>']),
         }
     }
 }
@@ -227,8 +237,8 @@ impl Canvas<'_> {
         self.glyph(
             icon_x,
             y,
-            self.glyphs.app(item.app),
-            app_color(item.app),
+            self.glyphs.icon(item.icon),
+            icon_color(item.icon),
             bg,
         );
         let text_x = icon_x + self.cw + 2.0;
@@ -277,8 +287,8 @@ impl Canvas<'_> {
         self.glyph(
             icon_x,
             y,
-            self.glyphs.app(item.app),
-            app_color(item.app),
+            self.glyphs.icon(item.icon),
+            icon_color(item.icon),
             bg,
         );
         if !item.active && item.activity {
@@ -499,7 +509,7 @@ mod tests {
             active,
             activity,
             cursor: None,
-            app: App::Shell,
+            icon: Icon::Shell(Place::Folder),
         }
     }
 
@@ -580,7 +590,61 @@ mod tests {
             ),
             ('*', '^', 'O', '@', '+')
         );
-        assert_eq!((all.cursor, all.shell), ('C', '>'));
+        assert_eq!(all.cursor, 'C');
+        assert_eq!(
+            (all.repo, all.home, all.folder),
+            ('\u{e0a0}', '⌂', '\u{f07b}')
+        );
+        assert_eq!((ascii.repo, ascii.home, ascii.folder), ('Y', '~', '>'));
+    }
+
+    const PLACES: [Place; 3] = [Place::Repo, Place::Home, Place::Folder];
+
+    #[test]
+    fn a_shell_in_a_repo_in_its_home_and_in_a_plain_folder_looks_different() {
+        for g in [
+            Glyphs::pick(|_| true, 'x', '|'),
+            Glyphs::pick(|c| c.is_ascii(), 'x', '|'),
+        ] {
+            let mut glyphs = PLACES.map(|p| g.icon(Icon::Shell(p)));
+            glyphs.sort_unstable();
+            let mut colors = PLACES.map(|p| icon_color(Icon::Shell(p)));
+            colors.sort_unstable();
+            assert!(
+                glyphs.windows(2).all(|w| w[0] != w[1]),
+                "two places share a glyph: {glyphs:?}"
+            );
+            assert!(
+                colors.windows(2).all(|w| w[0] != w[1]),
+                "two places share a colour: {colors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_collapsed_row_paints_the_icon_of_the_place_its_shell_sits_in() {
+        let items = PLACES.map(|p| Item {
+            icon: Icon::Shell(p),
+            ..item("HH", false, false)
+        });
+        let s = shoot(20.0, rail(), &items, Hit::Content);
+        let cell = |i: usize| {
+            let row = s.geo.rows[i];
+            Rect::new(row.x + INSET + 2.0, row.y, s.cell.0, row.h)
+        };
+        let drawn: Vec<Vec<u32>> = (0..PLACES.len()).map(|i| s.pixels(cell(i))).collect();
+        for (i, place) in PLACES.iter().enumerate() {
+            assert!(
+                s.count(cell(i), |p| p != BACKGROUND) > 0,
+                "nothing drawn for {place:?}"
+            );
+            for (j, other) in PLACES.iter().enumerate().skip(i + 1) {
+                assert_ne!(
+                    drawn[i], drawn[j],
+                    "{place:?} and {other:?} are drawn the same"
+                );
+            }
+        }
     }
 
     #[test]
@@ -723,7 +787,7 @@ mod tests {
                 active: false,
                 activity: false,
                 cursor: None,
-                app: App::Shell,
+                icon: Icon::Shell(Place::Folder),
             },
             item("HH", true, false),
         ];
@@ -927,7 +991,7 @@ mod tests {
 
         let items = [
             Item {
-                app: App::Claude,
+                icon: Icon::Cli(App::Claude),
                 path: r"~\code\foot-terminal",
                 ..item("HH", true, false)
             },
@@ -941,7 +1005,7 @@ mod tests {
         assert_eq!(s.at(active.x + 1.0, active.y + active.h - 1.0), ACCENT);
         assert_eq!(s.at(active.x + 2.0, active.y + 1.0), ROW_ACTIVE);
         assert!(
-            s.count(active, |p| p == app_color(App::Claude)) > 0,
+            s.count(active, |p| p == icon_color(Icon::Cli(App::Claude))) > 0,
             "no Claude icon"
         );
         assert!(s.count(active, |p| p == TITLE_ACTIVE) > 0, "no path tail");

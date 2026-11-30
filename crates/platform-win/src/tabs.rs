@@ -7,7 +7,7 @@ use input::field::Field;
 use layout::Rect;
 use layout::tabs::{Strip, TabId};
 
-use crate::apps::App;
+use crate::apps::{App, Icon, Place};
 use crate::panes::Panes;
 use crate::process;
 use crate::sidebar::Item;
@@ -19,7 +19,8 @@ struct Meta {
     path: String,
     name: Option<String>,
     activity: bool,
-    app: App,
+    app: Option<App>,
+    place: Place,
 }
 
 impl Meta {
@@ -30,10 +31,17 @@ impl Meta {
         self.dir = dir.map(Path::to_path_buf);
         self.folder = dir.map(folder_name).unwrap_or_default();
         self.path = dir.map(|d| display_path(d, home)).unwrap_or_default();
+        self.place = dir
+            .map(|d| place(d, home, |p| p.exists()))
+            .unwrap_or_default();
     }
 
     fn title(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.folder)
+    }
+
+    fn icon(&self) -> Icon {
+        self.app.map_or(Icon::Shell(self.place), Icon::Cli)
     }
 }
 
@@ -84,6 +92,22 @@ pub fn display_path(dir: &Path, home: Option<&Path>) -> String {
         };
     }
     dir.display().to_string()
+}
+
+fn is_home(dir: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|home| under(dir, home).is_some_and(|rest| rest.as_os_str().is_empty()))
+}
+
+// `.git` is a directory in a clone but a file holding a `gitdir:` line in a
+// worktree or a submodule, so the test is existence, never `is_dir`.
+fn place(dir: &Path, home: Option<&Path>, exists: impl Fn(&Path) -> bool) -> Place {
+    if is_home(dir, home) {
+        Place::Home
+    } else if dir.ancestors().any(|up| exists(&up.join(".git"))) {
+        Place::Repo
+    } else {
+        Place::Folder
+    }
 }
 
 fn expand_tilde(text: &str, home: Option<&Path>) -> PathBuf {
@@ -184,7 +208,7 @@ impl Tabs {
         if scan {
             self.scanned_at = Some(now);
         }
-        let mut seen: Vec<(TabId, Option<PathBuf>, Option<App>)> = Vec::new();
+        let mut seen: Vec<(TabId, Option<PathBuf>, Option<Option<App>>)> = Vec::new();
         for id in self.meta.keys() {
             let panes = if *id == shown {
                 Some(active)
@@ -195,8 +219,7 @@ impl Tabs {
             let app = scan.then(|| {
                 panes
                     .focused_pid()
-                    .map(|pid| App::pick(&process::descendants(&[pid])))
-                    .unwrap_or_default()
+                    .and_then(|pid| App::pick(&process::descendants(&[pid])))
             });
             seen.push((*id, panes.dir().map(Path::to_path_buf), app));
         }
@@ -230,7 +253,7 @@ impl Tabs {
                     active: *id == shown,
                     activity: meta.activity,
                     cursor: edit.map(|r| r.field.cursor()),
-                    app: meta.app,
+                    icon: meta.icon(),
                 })
             })
             .collect()
@@ -1251,6 +1274,49 @@ mod tests {
             r"d:\users\josé\code",
             "another drive is not under home"
         );
+    }
+
+    #[test]
+    fn a_shell_shows_whether_it_sits_in_a_repo_in_its_home_or_in_a_plain_folder() {
+        let home = Path::new(r"C:\Users\ana");
+        let repo = Path::new(r"C:\Users\ana\code\foothy");
+        let dot_git = repo.join(".git");
+        let found = |p: &Path| p == dot_git;
+        assert_eq!(place(repo, Some(home), found), Place::Repo);
+        assert_eq!(
+            place(&repo.join(r"crates\layout"), Some(home), found),
+            Place::Repo,
+            "a subdirectory of a repository is in the repository"
+        );
+        assert_eq!(place(home, Some(home), |_| false), Place::Home);
+        assert_eq!(
+            place(Path::new(r"c:\users\ANA"), Some(home), |_| false),
+            Place::Home,
+            "home matches whatever its case"
+        );
+        assert_eq!(
+            place(home, Some(home), |_| true),
+            Place::Home,
+            "home is home even when it is also a repository"
+        );
+        assert_eq!(
+            place(&home.join("notes"), Some(home), |_| false),
+            Place::Folder,
+            "inside home is not home"
+        );
+        assert_eq!(place(repo, None, |_| false), Place::Folder);
+    }
+
+    #[test]
+    fn the_dot_git_a_worktree_leaves_behind_is_a_file_and_still_counts() {
+        let root = std::env::temp_dir().join(format!("foothy-worktree-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("a temporary directory");
+        std::fs::write(root.join(".git"), "gitdir: C:\\repo\\.git\\worktrees\\wt\n")
+            .expect("a .git file");
+        let mut meta = Meta::default();
+        meta.show(Some(&root), None);
+        assert_eq!(meta.icon(), Icon::Shell(Place::Repo));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
