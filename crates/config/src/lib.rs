@@ -224,7 +224,6 @@ pub struct Config {
     pub working_directory: Option<String>,
     pub variant: Variant,
     pub colors: Colors,
-    /// Command name to logo file.
     pub tab_icons: BTreeMap<String, String>,
 }
 

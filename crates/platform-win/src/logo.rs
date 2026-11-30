@@ -12,8 +12,6 @@ const MAX_SIDE: u32 = 2048;
 const MAX_PIXELS: u64 = 1024 * 1024;
 const MAX_FILE: u64 = 8 << 20;
 const MAX_DECODE: usize = 24 << 20;
-/// Entries, not bytes: a cleared cache decodes again, so the room is for
-/// every tab at every box size the window has used.
 const CACHE: usize = 256;
 
 pub struct Logos {
