@@ -114,6 +114,7 @@ pub struct Settings {
     pub prompt_style: Option<ChipStyle>,
     pub theme: Option<String>,
     pub initial_variant: Option<Variant>,
+    pub working_directory: Option<String>,
 }
 
 impl Settings {
@@ -129,6 +130,7 @@ impl Settings {
             prompt_style: over.prompt_style.or(base.prompt_style),
             theme: over.theme.or(base.theme),
             initial_variant: over.initial_variant.or(base.initial_variant),
+            working_directory: over.working_directory.or(base.working_directory),
         }
     }
 }
@@ -210,6 +212,7 @@ pub struct Config {
     pub paste_warning: bool,
     pub prompt: bool,
     pub prompt_style: ChipStyle,
+    pub working_directory: Option<String>,
     pub variant: Variant,
     pub colors: Colors,
 }
@@ -263,6 +266,7 @@ impl Default for Config {
             paste_warning: true,
             prompt: true,
             prompt_style: ChipStyle::Surface,
+            working_directory: None,
             variant: Variant::Dark,
             colors: Colors {
                 foreground: DEFAULT_FOREGROUND,
@@ -315,6 +319,7 @@ impl Partial {
             paste_warning: self.settings.paste_warning.unwrap_or(d.paste_warning),
             prompt: self.settings.prompt.unwrap_or(d.prompt),
             prompt_style: self.settings.prompt_style.unwrap_or(d.prompt_style),
+            working_directory: self.settings.working_directory.clone(),
             variant,
             colors: Colors {
                 foreground: c.foreground.unwrap_or(d.colors.foreground),

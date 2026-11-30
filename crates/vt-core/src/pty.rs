@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -50,6 +50,7 @@ pub struct Pty {
     writer: Box<dyn Write + Send>,
     rx: Receiver<PtyEvent>,
     exit: Arc<Mutex<Option<portable_pty::ExitStatus>>>,
+    pid: Option<u32>,
 }
 
 fn pty_size(size: TermSize) -> PtySize {
@@ -77,6 +78,7 @@ impl Pty {
     ) -> anyhow::Result<Self> {
         let pair = native_pty_system().openpty(pty_size(size))?;
         let mut child = pair.slave.spawn_command(cmd)?;
+        let pid = child.process_id();
 
         // Holding the slave open keeps the master from ever seeing EOF.
         drop(pair.slave);
@@ -138,7 +140,20 @@ impl Pty {
             writer,
             rx,
             exit,
+            pid,
         })
+    }
+
+    pub fn detached(writer: Box<dyn Write + Send>) -> (Self, Sender<PtyEvent>) {
+        let (tx, rx) = channel();
+        let pty = Self {
+            master: None,
+            writer,
+            rx,
+            exit: Arc::new(Mutex::new(None)),
+            pid: None,
+        };
+        (pty, tx)
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -163,6 +178,20 @@ impl Pty {
 
     pub fn child_exited(&self) -> Option<portable_pty::ExitStatus> {
         self.exit.lock().unwrap().clone()
+    }
+
+    pub fn process_id(&self) -> Option<u32> {
+        self.pid
+    }
+}
+
+impl Write for Pty {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
     }
 }
 
@@ -250,6 +279,40 @@ mod tests {
         assert!(!read.more);
     }
 
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_detached_pty_reads_its_sender_and_writes_to_its_writer() {
+        let sink = Shared::default();
+        let (mut pty, tx) = Pty::detached(Box::new(sink.clone()));
+        assert_eq!(pty.process_id(), None);
+        assert!(pty.child_exited().is_none());
+
+        tx.send(PtyEvent::Output(b"in".to_vec())).unwrap();
+        let read = pty.drain(10);
+        assert_eq!(read.bytes, b"in");
+        assert!(!read.eof, "the sender is still alive");
+
+        pty.write(b"one,").unwrap();
+        Write::write_all(&mut pty, b"two").unwrap();
+        assert_eq!(*sink.0.lock().unwrap(), b"one,two");
+
+        drop(tx);
+        assert!(pty.drain(10).eof);
+    }
+
     #[test]
     fn child_exit_is_reported() {
         let size = TermSize::new(40, 10);
@@ -259,6 +322,40 @@ mod tests {
         assert!(
             run_until_exit(pty, size).is_some(),
             "the child exited but child_exited() never reported it"
+        );
+    }
+
+    #[test]
+    fn the_pid_is_the_one_the_child_reports_for_itself() {
+        let size = TermSize::new(40, 10);
+        let mut cmd = CommandBuilder::new("powershell.exe");
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-Command",
+            "Write-Output \"pid=$PID.\"; Start-Sleep -Seconds 30",
+        ]);
+        let mut pty = Pty::spawn(cmd, size).expect("spawn");
+        let pid = pty.process_id().expect("a spawned child has a pid");
+
+        let mut term = Terminal::new(size);
+        let wanted = format!("pid={pid}.");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !term.screen_text().contains(&wanted) && Instant::now() < deadline {
+            let bytes = pty.drain(10).bytes;
+            if !bytes.is_empty() {
+                term.feed(&bytes);
+                let replies = term.take_pty_replies();
+                if !replies.is_empty() {
+                    let _ = pty.write(&replies);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let screen = term.screen_text();
+        assert!(
+            screen.contains(&wanted),
+            "process_id() said {pid}, the child printed: {screen:?}"
         );
     }
 

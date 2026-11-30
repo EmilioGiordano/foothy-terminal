@@ -1,0 +1,91 @@
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+
+/// Walks every process on the machine: call it when the user closes a tab,
+/// never from a timer (docs/02 §3: idle costs 0% CPU).
+pub fn children_of(parents: &[u32]) -> Vec<u32> {
+    if parents.is_empty() {
+        return Vec::new();
+    }
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    // Process32FirstW fails unless dwSize is filled in first.
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+
+    let mut children = Vec::new();
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while more {
+        if parents.contains(&entry.th32ParentProcessID) {
+            children.push(entry.th32ProcessID);
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    unsafe { CloseHandle(snapshot) };
+    children
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    fn sleeper() -> std::process::Child {
+        Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping.exe")
+    }
+
+    #[test]
+    fn a_spawned_child_is_listed_under_its_parent_and_under_nobody_else() {
+        let me = std::process::id();
+        let mut child = sleeper();
+        let mine = children_of(&[me]);
+        let its_own = children_of(&[child.id()]);
+        let among_several = children_of(&[u32::MAX, me]);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            mine.contains(&child.id()),
+            "{} is missing from the children of {me}: {mine:?}",
+            child.id()
+        );
+        assert!(
+            !mine.contains(&me),
+            "a process is not its own child: {mine:?}"
+        );
+        assert!(
+            !its_own.contains(&child.id()),
+            "listed under a parent that is not its own: {its_own:?}"
+        );
+        assert!(
+            among_several.contains(&child.id()),
+            "every parent in the list must be looked at: {among_several:?}"
+        );
+    }
+
+    #[test]
+    fn a_child_that_exited_is_no_longer_listed() {
+        let me = std::process::id();
+        let mut child = sleeper();
+        let pid = child.id();
+        assert!(
+            children_of(&[me]).contains(&pid),
+            "the child must be listed while it runs, or its absence proves nothing"
+        );
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        let after = children_of(&[me]);
+        assert!(!after.contains(&pid), "{pid} is still listed: {after:?}");
+    }
+}

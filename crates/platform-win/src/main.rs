@@ -8,20 +8,26 @@ mod config_file;
 mod overlay;
 mod palette;
 mod panes;
+mod process;
 mod prompt;
+mod sidebar;
+mod tabs;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use input::paste::{self, Risk};
 use input::{Key, Mods};
+use layout::tabs::{Geometry, Hit, Metrics, Sidebar, TabId};
 use layout::{Direction, Divider, DividerId, DropZone, Orientation, PaneId, Rect};
-use panes::{DIVIDER_DRAW, Panes};
+use panes::{DIVIDER_DRAW, DIVIDER_HIT, Panes};
 use render::{CursorLook, Renderer};
-use vt_core::{CursorShape, Scroll, SelectionType, Side, TermEvent, TermSize};
+use tabs::Tabs;
+use vt_core::{CursorShape, Scroll, SelectionType, Side, TermSize};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -31,9 +37,6 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 const FONT_PATH: &str = r"C:\Windows\Fonts\CascadiaMono.ttf";
 const LINES_PER_NOTCH: i32 = 3;
-/// ConPTY leaves bytes in flight past the child's exit, so reading has to go on
-/// for a while or the last output is lost.
-const TAIL_GRACE: Duration = Duration::from_millis(60);
 
 const HEADER_FOCUSED: u32 = 0x0027_4a5c;
 const HEADER_IDLE: u32 = 0x001a_2f38;
@@ -112,6 +115,144 @@ fn ctrl_c_action(shift: bool, has_selection: bool) -> CtrlC {
         (false, true) => CtrlC::CopyOrInterrupt,
         (false, false) => CtrlC::Interrupt,
     }
+}
+
+/// state.ini is a text file anyone can edit: the width is clamped on the way in.
+fn sidebar_from(state: &config_file::State) -> Sidebar {
+    Sidebar {
+        width: state
+            .sidebar_width
+            .map_or(layout::tabs::DEFAULT_WIDTH, |w| {
+                layout::tabs::clamp_width(w as f32)
+            }),
+        collapsed: state.sidebar_collapsed.unwrap_or(false),
+    }
+}
+
+/// Reduced to the cases that paint differently, so moving within one of them
+/// does not repaint the window.
+fn hover_of(hit: Hit) -> Hit {
+    match hit {
+        Hit::Edge | Hit::Blank | Hit::Content => Hit::Content,
+        painted => painted,
+    }
+}
+
+fn side_cursor(hit: Hit) -> CursorIcon {
+    match hit {
+        Hit::Edge => CursorIcon::ColResize,
+        Hit::Row(_) | Hit::Close(_) | Hit::NewTab | Hit::Toggle => CursorIcon::Pointer,
+        Hit::Blank | Hit::Content => CursorIcon::Default,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabKey {
+    New,
+    Next,
+    Previous,
+    GoTo(usize),
+    MoveUp,
+    MoveDown,
+    ToggleSidebar,
+}
+
+impl TabKey {
+    /// A held key repeats: without this, Ctrl+Shift+T opens a shell per repeat.
+    fn once_per_press(self) -> bool {
+        matches!(self, TabKey::New | TabKey::ToggleSidebar)
+    }
+}
+
+/// Alt is refused: Windows reports AltGr as Ctrl+Alt, and AltGr types characters.
+fn tab_key(key: &WKey, mods: Mods) -> Option<TabKey> {
+    if !mods.ctrl || mods.alt {
+        return None;
+    }
+    Some(match (key, mods.shift) {
+        (WKey::Named(NamedKey::Tab), false) => TabKey::Next,
+        (WKey::Named(NamedKey::Tab), true) => TabKey::Previous,
+        (WKey::Named(NamedKey::PageUp), true) => TabKey::MoveUp,
+        (WKey::Named(NamedKey::PageDown), true) => TabKey::MoveDown,
+        (WKey::Character(c), true) if c.eq_ignore_ascii_case("t") => TabKey::New,
+        (WKey::Character(c), true) if c.eq_ignore_ascii_case("b") => TabKey::ToggleSidebar,
+        (WKey::Character(c), false) => {
+            let mut chars = c.chars();
+            let digit = chars.next()?.to_digit(10).filter(|d| *d >= 1)?;
+            if chars.next().is_some() {
+                return None;
+            }
+            TabKey::GoTo(digit as usize - 1)
+        }
+        _ => return None,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RenameInput {
+    Edit(Key),
+    Confirm,
+    Cancel,
+    Ignore,
+    Leave,
+}
+
+fn rename_input(key: &WKey, text: Option<&str>, mods: Mods) -> RenameInput {
+    let palette = mods.ctrl
+        && mods.shift
+        && !mods.alt
+        && matches!(key, WKey::Character(c) if c.eq_ignore_ascii_case("p"));
+    if palette || tab_key(key, mods).is_some() {
+        return RenameInput::Leave;
+    }
+    // Ctrl with Alt is AltGr, which types characters: only one of the two is a
+    // shortcut, and it must not reach the name as a letter.
+    if mods.ctrl != mods.alt {
+        return RenameInput::Ignore;
+    }
+    match translate(key, text) {
+        Some(Key::Enter) => RenameInput::Confirm,
+        Some(Key::Escape) => RenameInput::Cancel,
+        Some(key) => RenameInput::Edit(key),
+        None => RenameInput::Ignore,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabMenu {
+    Rename,
+    Close,
+}
+
+const TAB_MENU: [(TabMenu, &str); 2] = [
+    (TabMenu::Rename, "Rename tab"),
+    (TabMenu::Close, "Close tab"),
+];
+
+// Ids start at 1: the menu answers 0 when it is dismissed.
+fn tab_menu_items() -> Vec<(u32, &'static str)> {
+    (1..)
+        .zip(TAB_MENU)
+        .map(|(id, (_, label))| (id, label))
+        .collect()
+}
+
+fn tab_menu_pick(picked: u32) -> Option<TabMenu> {
+    let index = (picked as usize).checked_sub(1)?;
+    TAB_MENU.get(index).map(|(action, _)| *action)
+}
+
+fn tab_menu_row(hit: Hit) -> Option<usize> {
+    match hit {
+        Hit::Row(index) | Hit::Close(index) => Some(index),
+        Hit::Content | Hit::Edge | Hit::NewTab | Hit::Toggle | Hit::Blank => None,
+    }
+}
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+fn is_double_click(last: Option<(Instant, usize)>, now: Instant, row: usize) -> bool {
+    last.is_some_and(|(at, on)| on == row && now.duration_since(at) < DOUBLE_CLICK)
 }
 
 fn warning_for(risk: Risk, text: &str) -> Option<String> {
@@ -282,6 +423,13 @@ struct App {
     _context: Option<softbuffer::Context<Rc<Window>>>,
     renderer: Renderer,
     panes: Panes,
+    tabs: Tabs,
+    sidebar: Sidebar,
+    side: Geometry,
+    side_hover: Hit,
+    side_glyphs: sidebar::Glyphs,
+    resizing_sidebar: bool,
+    home: Option<PathBuf>,
     mods: Mods,
     size: TermSize,
     dirty: bool,
@@ -302,6 +450,7 @@ struct App {
     focus_glyph: char,
     last_click: Option<(Instant, usize, usize)>,
     click_streak: u8,
+    side_click: Option<(Instant, usize)>,
     focused: bool,
     blink: Option<Duration>,
     blink_on: bool,
@@ -331,6 +480,15 @@ struct Opened {
     /// Last previewed row, so a repeated index does not repaint. Keyed by
     /// mode: two lists number their rows from zero.
     shown: Option<(palette::Mode, usize)>,
+}
+
+fn side_metrics(renderer: &Renderer) -> Metrics {
+    let (cell_w, cell_h) = renderer.cell_size();
+    Metrics {
+        cell_w: cell_w as f32,
+        cell_h: cell_h as f32,
+        edge_hit: DIVIDER_HIT,
+    }
 }
 
 /// A file that exists is not a font, so both the read and the parse fall back.
@@ -373,8 +531,19 @@ impl App {
         let close_glyph = pick(&CLOSE_GLYPHS, 'x');
         let focus_glyph = pick(&FOCUS_GLYPHS, '|');
 
+        let side_glyphs =
+            sidebar::Glyphs::pick(|c| renderer.has_glyph(c), close_glyph, focus_glyph);
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let start = std::env::current_dir().ok().or_else(|| home.clone());
+        let tabs = Tabs::new(home.clone());
+        let sidebar = sidebar_from(&state);
+        let nowhere = Rect::new(0.0, 0.0, 0.0, 0.0);
+        let side = layout::tabs::geometry(nowhere, sidebar, 1, 0, side_metrics(&renderer));
+
         let mut panes = Panes::new(header_h, cell_w);
         panes.set_prompt(prompt_command(&cfg, &renderer));
+        panes.set_cwd(start);
+        panes.set_host(std::env::var("COMPUTERNAME").ok());
         if let Some(e) = chip_values(&cfg, &renderer).and_then(|t| config_file::save_chip(&t).err())
         {
             log_chip_failure(&e);
@@ -386,6 +555,13 @@ impl App {
             _context: None,
             renderer,
             panes,
+            tabs,
+            sidebar,
+            side,
+            side_hover: Hit::Content,
+            side_glyphs,
+            resizing_sidebar: false,
+            home,
             mods: Mods::default(),
             size: TermSize::new(100, 30),
             dirty: true,
@@ -404,6 +580,7 @@ impl App {
             focus_glyph,
             last_click: None,
             click_streak: 0,
+            side_click: None,
             focused: true,
             blink: None,
             blink_on: true,
@@ -436,9 +613,18 @@ impl App {
             .unwrap_or((0, 0))
     }
 
-    fn content(&self) -> Rect {
+    fn window_rect(&self) -> Rect {
         let (w, h) = self.window_px();
         Rect::new(0.0, 0.0, w as f32, h as f32)
+    }
+
+    fn content(&self) -> Rect {
+        layout::tabs::content(self.window_rect(), self.sidebar)
+    }
+
+    fn lone_pane_size(&self) -> TermSize {
+        let (_, area) = self.panes.chrome(self.content(), false);
+        self.renderer.grid_size(area.w, area.h)
     }
 
     fn show_headers(&self) -> bool {
@@ -454,97 +640,257 @@ impl App {
     }
 
     fn pump(&mut self) {
-        let ids: Vec<PaneId> = self.panes.panes.keys().copied().collect();
-        let mut finished = Vec::new();
-        let mut pending = false;
-
-        for id in ids {
-            let Some(pane) = self.panes.panes.get_mut(&id) else {
-                continue;
-            };
-            let Some(pty) = pane.pty.as_mut() else {
-                continue;
-            };
-            let read = pty.drain(10);
-            let exited = pty.child_exited().is_some();
-            pending |= read.more;
-
-            if !read.bytes.is_empty() {
-                pane.term.feed(&read.bytes);
-                self.dirty = true;
-                let replies = pane.term.take_pty_replies();
-                if !replies.is_empty() {
-                    let _ = pty.write(&replies);
-                }
-                for event in pane.term.drain_events() {
-                    if let TermEvent::Title(t) = event {
-                        pane.title = t;
-                    }
-                }
-            }
-            if read.eof || exited {
-                finished.push(id);
-            }
-        }
-
-        for id in finished {
-            self.end_pane(id);
+        let pumped = self.tabs.pump(&mut self.panes, Instant::now());
+        // A hidden tab repaints once, to show its dot, and never again for the
+        // output that follows.
+        if pumped.visible || pumped.flagged {
+            self.dirty = true;
         }
         self.reap_ending();
 
         // Work is capped per turn, so the leftovers have to be claimed here: the
         // waker only fires for new bytes.
-        if pending {
+        if pumped.more {
             let _ = self.proxy.send_event(());
         }
     }
 
-    /// The tail is collected over the following turns, never by sleeping here:
-    /// this runs on the UI thread.
     fn end_pane(&mut self, id: PaneId) {
-        if let Some(pane) = self.panes.panes.get_mut(&id)
-            && pane.ending.is_none()
-        {
-            pane.ending = Some(Instant::now() + TAIL_GRACE);
-        }
+        self.panes.end(id, Instant::now());
     }
 
     fn reap_ending(&mut self) {
-        let now = Instant::now();
-        let done: Vec<PaneId> = self
-            .panes
-            .panes
-            .iter()
-            .filter(|(_, p)| p.ending.is_some_and(|deadline| now >= deadline))
-            .map(|(id, _)| *id)
-            .collect();
-
-        let reaped = !done.is_empty();
-        for id in done {
-            if let Some(pane) = self.panes.panes.get_mut(&id) {
-                pane.pty = None;
-            }
-            let area = self.content();
-            if !self.panes.close(id, area) {
-                self.panes.panes.remove(&id);
-            } else {
-                self.relayout();
-            }
+        let area = self.content();
+        let reaped = self.tabs.reap(&mut self.panes, Instant::now(), area);
+        if !reaped.any {
+            return;
+        }
+        if reaped.switched {
+            self.forget_pane_state();
+            self.restart_blink();
+        }
+        if !self.panes.is_empty() {
+            self.relayout();
         }
         // about_to_wait reaches here and schedules no frame of its own: without
         // this the closed pane stays painted until the next input.
-        if reaped {
+        self.redraw_soon();
+    }
+
+    fn ending_deadline(&self) -> Option<Instant> {
+        self.tabs.ending_deadline(&self.panes)
+    }
+
+    /// Pane ids are per tab: anything keyed by one would point at a stranger
+    /// once another tab is on screen.
+    fn forget_pane_state(&mut self) {
+        self.dragging = None;
+        self.moving = None;
+        self.preview = None;
+        self.selecting = false;
+        self.hover_close = None;
+        self.last_click = None;
+        self.click_streak = 0;
+    }
+
+    fn tab_changed(&mut self) {
+        self.forget_pane_state();
+        self.relayout();
+        self.restart_blink();
+        self.redraw_soon();
+    }
+
+    fn new_tab(&mut self) {
+        let current = std::env::current_dir().ok();
+        let (dir, note) = tabs::new_tab_dir(
+            self.cfg.working_directory.as_deref(),
+            self.home.as_deref(),
+            current.as_deref(),
+            |p| p.is_dir(),
+        );
+        if let Some(note) = note {
+            eprintln!("foothy: {note}");
+        }
+        let mut fresh = self.panes.sibling(dir);
+        fresh.open(0, self.lone_pane_size(), Some(self.waker()));
+        self.tabs.add(&mut self.panes, fresh);
+        self.tab_changed();
+    }
+
+    fn side_hit(&self) -> Hit {
+        self.side.hit(self.mouse.0 as f32, self.mouse.1 as f32)
+    }
+
+    /// The width is written once, here: a write per mouse move would hit the
+    /// disk at the pointer's rate.
+    fn end_sidebar_drag(&mut self) {
+        if !std::mem::take(&mut self.resizing_sidebar) {
+            return;
+        }
+        let width = Some(self.sidebar.width as u32);
+        if self.state.sidebar_width != width {
+            self.state.sidebar_width = width;
+            self.save_state(config_file::Field::SidebarWidth);
+        }
+    }
+
+    fn rename_tab(&mut self) {
+        if self.sidebar.collapsed {
+            self.toggle_sidebar();
+        }
+        self.tabs.rename_start(&self.panes);
+        self.redraw_soon();
+    }
+
+    fn end_rename(&mut self, keep: bool) {
+        let ended = if keep {
+            self.tabs.rename_confirm()
+        } else {
+            self.tabs.rename_cancel()
+        };
+        if ended {
+            self.restart_blink();
             self.redraw_soon();
         }
     }
 
-    fn ending_deadline(&self) -> Option<Instant> {
-        self.panes.panes.values().filter_map(|p| p.ending).min()
+    fn key_goes_to_rename(&mut self, event: &KeyEvent) -> bool {
+        let text = event.text.as_ref().map(|s| s.as_str());
+        match rename_input(&event.logical_key, text, self.mods) {
+            RenameInput::Leave => {
+                self.end_rename(true);
+                return false;
+            }
+            RenameInput::Confirm => self.end_rename(true),
+            RenameInput::Cancel => self.end_rename(false),
+            RenameInput::Edit(key) => {
+                if self.tabs.rename_key(&key) {
+                    self.redraw_soon();
+                }
+            }
+            RenameInput::Ignore => {}
+        }
+        true
+    }
+
+    fn click_stays_in_rename(&mut self) -> bool {
+        let Some(row) = self.tabs.renaming() else {
+            return false;
+        };
+        if self.side_hit() == Hit::Row(row) {
+            return true;
+        }
+        self.end_rename(true);
+        false
+    }
+
+    fn tab_menu(&mut self, index: usize, event_loop: &ActiveEventLoop) {
+        let Some(id) = self.tabs.id_at(index) else {
+            return;
+        };
+        let picked = chrome::popup_menu(self.hwnd as _, &tab_menu_items());
+        match tab_menu_pick(picked) {
+            Some(TabMenu::Rename) => {
+                if self.tabs.activate(&mut self.panes, id) {
+                    self.tab_changed();
+                }
+                self.rename_tab();
+            }
+            Some(TabMenu::Close) => self.close_tab(id, event_loop),
+            None => {}
+        }
+    }
+
+    fn sidebar_press(&mut self, hit: Hit, event_loop: &ActiveEventLoop) {
+        let last = self.side_click.take();
+        match hit {
+            Hit::Edge => self.resizing_sidebar = true,
+            Hit::Row(index) => {
+                let now = Instant::now();
+                if let Some(id) = self.tabs.id_at(index)
+                    && self.tabs.activate(&mut self.panes, id)
+                {
+                    self.tab_changed();
+                }
+                let on_screen = index == self.tabs.active_index();
+                if is_double_click(last, now, index) && on_screen && !self.sidebar.collapsed {
+                    self.rename_tab();
+                } else {
+                    self.side_click = Some((now, index));
+                }
+            }
+            Hit::Close(index) => {
+                if let Some(id) = self.tabs.id_at(index) {
+                    self.close_tab(id, event_loop);
+                }
+            }
+            Hit::NewTab => self.new_tab(),
+            Hit::Toggle => self.toggle_sidebar(),
+            Hit::Blank | Hit::Content => {}
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar.collapsed = !self.sidebar.collapsed;
+        self.state.sidebar_collapsed = Some(self.sidebar.collapsed);
+        self.save_state(config_file::Field::SidebarCollapsed);
+        self.relayout();
+        self.redraw_soon();
+    }
+
+    fn tab_action(&mut self, action: TabKey) {
+        let changed = match action {
+            TabKey::New => {
+                self.new_tab();
+                return;
+            }
+            TabKey::ToggleSidebar => {
+                self.toggle_sidebar();
+                return;
+            }
+            TabKey::Next => self.tabs.select_next(&mut self.panes),
+            TabKey::Previous => self.tabs.select_previous(&mut self.panes),
+            TabKey::GoTo(index) => self.tabs.go_to(&mut self.panes, index),
+            TabKey::MoveUp => self.tabs.move_up(),
+            TabKey::MoveDown => self.tabs.move_down(),
+        };
+        if changed {
+            self.tab_changed();
+        }
+    }
+
+    fn close_tab(&mut self, id: TabId, event_loop: &ActiveEventLoop) {
+        let shells = self.tabs.shell_pids(&self.panes, id);
+        if !process::children_of(&shells).is_empty() {
+            let question = tabs::close_message(self.tabs.title(&self.panes, id));
+            if !chrome::confirm(self.hwnd as _, "Close tab", &question) {
+                return;
+            }
+        }
+        if !self.tabs.close(&mut self.panes, id) {
+            event_loop.exit();
+            return;
+        }
+        self.tab_changed();
     }
 
     fn relayout(&mut self) {
+        self.side = layout::tabs::geometry(
+            self.window_rect(),
+            self.sidebar,
+            self.tabs.len(),
+            self.tabs.active_index(),
+            side_metrics(&self.renderer),
+        );
+        if !self.selecting {
+            self.side_hover = hover_of(self.side_hit());
+        }
         let area = self.content();
         if area.w <= 0.0 || area.h <= 0.0 {
+            // A window no wider than the sidebar shows no pane: rectangles kept
+            // from before would still take clicks.
+            self.rects.clear();
+            self.dividers.clear();
             return;
         }
         let show = self.show_headers();
@@ -609,9 +955,8 @@ impl App {
             .focused()
             .map(|p| p.term.size())
             .unwrap_or(self.size);
-        if let Some(new) = self.panes.split(zone) {
-            let waker = self.waker();
-            self.panes.open(new, size, Some(waker));
+        let waker = self.waker();
+        if self.panes.split_open(zone, size, Some(waker)).is_some() {
             self.relayout();
             self.redraw_soon();
         }
@@ -619,7 +964,7 @@ impl App {
 
     fn close_focused(&mut self, event_loop: &ActiveEventLoop) {
         if self.panes.len() <= 1 {
-            event_loop.exit();
+            self.close_tab(self.tabs.active(), event_loop);
             return;
         }
         self.end_pane(self.panes.focus);
@@ -693,6 +1038,7 @@ impl App {
         self.moving = None;
         self.preview = None;
         self.selecting = false;
+        self.end_sidebar_drag();
         self.set_cursor(CursorIcon::Default);
         // A notice belongs to the session that produced it.
         self.status = None;
@@ -957,6 +1303,7 @@ impl App {
             palette::Action::ZoomOut => self.zoom(-1),
             palette::Action::ResetZoom => self.reset_zoom(),
             palette::Action::ScrollToTop => self.scroll_focused(Scroll::Top),
+            palette::Action::RenameTab => self.rename_tab(),
         }
     }
 
@@ -1058,14 +1405,15 @@ impl App {
         if !self.renderer.set_font_size(px) {
             return;
         }
-        self.panes
-            .set_metrics(self.renderer.header_height(), self.renderer.cell_size().0);
+        let (header_h, cell_w) = (self.renderer.header_height(), self.renderer.cell_size().0);
+        self.panes.set_metrics(header_h, cell_w);
+        self.tabs.set_metrics(header_h, cell_w);
         self.relayout();
         self.redraw_soon();
     }
 
     fn cursor_look(&self) -> CursorLook {
-        if !self.focused {
+        if !self.focused || self.tabs.renaming().is_some() {
             return CursorLook::Hollow;
         }
         if !self.blink_on {
@@ -1253,6 +1601,16 @@ impl App {
                 .outline_area(&mut buffer, w, h, area, DROP_TINT, outline);
         }
 
+        sidebar::draw(
+            &mut self.renderer,
+            &mut buffer,
+            (w, h),
+            &self.side,
+            &self.tabs.items(&self.panes),
+            self.side_hover,
+            &self.side_glyphs,
+        );
+
         if let Some(open) = self.open.as_ref()
             && let Some(list) = self.themes.as_ref()
         {
@@ -1283,7 +1641,7 @@ impl ApplicationHandler for App {
             // Physical, not logical: the cell metrics are already in pixels, so
             // scaling them again by the DPI factor oversizes the window.
             .with_inner_size(winit::dpi::PhysicalSize::new(
-                (cw * self.size.columns) as u32,
+                (cw * self.size.columns) as u32 + self.sidebar.shown_width() as u32,
                 (ch * self.size.screen_lines) as u32,
             ));
         let window = Rc::new(event_loop.create_window(attrs).expect("create window"));
@@ -1314,8 +1672,7 @@ impl ApplicationHandler for App {
         self._context = Some(context);
         self.surface = Some(surface);
 
-        let (w, h) = self.window_px();
-        self.size = self.renderer.grid_size(w, h);
+        self.size = self.lone_pane_size();
         let waker = self.waker();
         self.panes.open(0, self.size, Some(waker));
         self.relayout();
@@ -1334,6 +1691,14 @@ impl ApplicationHandler for App {
         if self.open.is_some() && self.palette_event(&event, event_loop) {
             return;
         }
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            ..
+        } = &event
+            && self.click_stays_in_rename()
+        {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
 
@@ -1342,10 +1707,12 @@ impl ApplicationHandler for App {
                 // The button release lands on whoever stole the focus, so a drag
                 // left armed here resumes on the next mouse move.
                 if !focused {
+                    self.end_rename(true);
                     self.dragging = None;
                     self.moving = None;
                     self.preview = None;
                     self.selecting = false;
+                    self.end_sidebar_drag();
                     self.set_cursor(CursorIcon::Default);
                 }
                 self.restart_blink();
@@ -1376,11 +1743,22 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                if self.tabs.renaming().is_some() && self.key_goes_to_rename(&event) {
+                    return;
+                }
+
                 if self.mods.alt
                     && !self.mods.ctrl
                     && let Some(dir) = arrow_direction(&event.logical_key)
                 {
                     self.navigate(dir);
+                    return;
+                }
+
+                if let Some(action) = tab_key(&event.logical_key, self.mods) {
+                    if !(event.repeat && action.once_per_press()) {
+                        self.tab_action(action);
+                    }
                     return;
                 }
 
@@ -1476,6 +1854,16 @@ impl ApplicationHandler for App {
                 let previous = self.mouse;
                 self.mouse = (position.x, position.y);
 
+                if self.resizing_sidebar {
+                    let width = layout::tabs::clamp_width(position.x as f32);
+                    if width != self.sidebar.width {
+                        self.sidebar.width = width;
+                        self.relayout();
+                        self.redraw_soon();
+                    }
+                    return;
+                }
+
                 if self.moving.is_some() {
                     let area = self.content();
                     let current = self.preview.as_ref().map(|p| p.target);
@@ -1516,6 +1904,24 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                // A selection dragged out over the sidebar is still a selection.
+                let side = if self.selecting {
+                    Hit::Content
+                } else {
+                    self.side_hit()
+                };
+                if hover_of(side) != self.side_hover {
+                    self.side_hover = hover_of(side);
+                    self.redraw_soon();
+                }
+                if side != Hit::Content {
+                    if self.hover_close.take().is_some() {
+                        self.redraw_soon();
+                    }
+                    self.set_cursor(side_cursor(side));
+                    return;
+                }
+
                 let over_close = self.close_button_at(position.x, position.y);
                 if over_close != self.hover_close {
                     self.hover_close = over_close;
@@ -1548,6 +1954,12 @@ impl ApplicationHandler for App {
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    let side = self.side_hit();
+                    if side != Hit::Content {
+                        self.sidebar_press(side, event_loop);
+                        return;
+                    }
+
                     // A divider takes precedence: its hit area overlaps the panes.
                     if let Some(d) = self.divider_at(self.mouse.0, self.mouse.1) {
                         self.dragging = Some(d.id);
@@ -1557,7 +1969,7 @@ impl ApplicationHandler for App {
                     // The close button sits inside the header: check it first.
                     if let Some(id) = self.close_button_at(self.mouse.0, self.mouse.1) {
                         if self.panes.len() <= 1 {
-                            event_loop.exit();
+                            self.close_tab(self.tabs.active(), event_loop);
                         } else {
                             self.end_pane(id);
                             self.redraw_soon();
@@ -1585,7 +1997,7 @@ impl ApplicationHandler for App {
 
                     let now = Instant::now();
                     let same_spot = self.last_click.is_some_and(|(t, r, c)| {
-                        (r, c) == (row, col) && now.duration_since(t) < Duration::from_millis(400)
+                        (r, c) == (row, col) && now.duration_since(t) < DOUBLE_CLICK
                     });
                     self.click_streak = if same_spot {
                         (self.click_streak + 1).min(2)
@@ -1609,6 +2021,7 @@ impl ApplicationHandler for App {
                 ElementState::Released => {
                     self.selecting = false;
                     self.dragging = None;
+                    self.end_sidebar_drag();
 
                     if let Some(pane) = self.moving.take() {
                         // The landing slot comes from the target, not from the
@@ -1629,8 +2042,21 @@ impl ApplicationHandler for App {
                 button: MouseButton::Middle,
                 ..
             } => {
+                if self.side_hit() != Hit::Content {
+                    return;
+                }
                 self.paste();
                 self.redraw_soon();
+            }
+
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if let Some(index) = tab_menu_row(self.side_hit()) {
+                    self.tab_menu(index, event_loop);
+                }
             }
 
             WindowEvent::MouseWheel { delta, .. } if self.mods.ctrl => {
@@ -1648,7 +2074,7 @@ impl ApplicationHandler for App {
                         (p.y / self.renderer.cell_size().1 as f64) as i32
                     }
                 };
-                if lines == 0 {
+                if lines == 0 || self.side_hit() != Hit::Content {
                     return;
                 }
                 let target = self
@@ -1658,6 +2084,22 @@ impl ApplicationHandler for App {
                 if let Some(pane) = self.panes.panes.get_mut(&target) {
                     pane.term.scroll(Scroll::Delta(lines));
                     self.redraw_soon();
+                }
+            }
+
+            WindowEvent::CursorLeft { .. } => {
+                // A drag keeps reporting from outside the window and measures
+                // from the last position, so that one is left alone.
+                let dragging = self.dragging.is_some()
+                    || self.moving.is_some()
+                    || self.selecting
+                    || self.resizing_sidebar;
+                if !dragging {
+                    self.mouse = (-1.0, -1.0);
+                    if self.side_hover != Hit::Content {
+                        self.side_hover = Hit::Content;
+                        self.redraw_soon();
+                    }
                 }
             }
 
@@ -1726,6 +2168,321 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CTRL: Mods = Mods {
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
+    const CTRL_SHIFT: Mods = Mods {
+        ctrl: true,
+        alt: false,
+        shift: true,
+    };
+    const SHIFT: Mods = Mods {
+        ctrl: false,
+        alt: false,
+        shift: true,
+    };
+    const NONE: Mods = Mods {
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+
+    fn ch(text: &str) -> WKey {
+        WKey::Character(text.into())
+    }
+
+    fn named(key: NamedKey) -> WKey {
+        WKey::Named(key)
+    }
+
+    #[test]
+    fn while_a_tab_is_renamed_keys_edit_the_name() {
+        use RenameInput::{Cancel, Confirm, Edit, Ignore};
+        let alt_gr = Mods {
+            ctrl: true,
+            alt: true,
+            shift: false,
+        };
+
+        assert_eq!(
+            rename_input(&ch("a"), Some("a"), NONE),
+            Edit(Key::Char('a'))
+        );
+        assert_eq!(
+            rename_input(&ch("A"), Some("A"), SHIFT),
+            Edit(Key::Char('A'))
+        );
+        assert_eq!(
+            rename_input(&named(NamedKey::Space), Some(" "), NONE),
+            Edit(Key::Char(' '))
+        );
+        assert_eq!(
+            rename_input(&ch("@"), Some("@"), alt_gr),
+            Edit(Key::Char('@')),
+            "AltGr types a character"
+        );
+        for (key, edit) in [
+            (NamedKey::Backspace, Key::Backspace),
+            (NamedKey::Delete, Key::Delete),
+            (NamedKey::ArrowLeft, Key::Left),
+            (NamedKey::ArrowRight, Key::Right),
+            (NamedKey::Home, Key::Home),
+            (NamedKey::End, Key::End),
+        ] {
+            assert_eq!(rename_input(&named(key), None, NONE), Edit(edit), "{key:?}");
+        }
+        assert_eq!(
+            rename_input(&named(NamedKey::Enter), Some("\r"), NONE),
+            Confirm
+        );
+        assert_eq!(
+            rename_input(&named(NamedKey::Escape), Some("\x1b"), NONE),
+            Cancel
+        );
+        assert_eq!(rename_input(&named(NamedKey::Shift), None, SHIFT), Ignore);
+    }
+
+    #[test]
+    fn while_a_tab_is_renamed_a_shortcut_never_types_into_the_name() {
+        use RenameInput::{Ignore, Leave};
+        let alt = Mods {
+            ctrl: false,
+            alt: true,
+            shift: false,
+        };
+
+        for (key, text, mods) in [
+            (ch("c"), Some("\x03"), CTRL),
+            (ch("v"), Some("\x16"), CTRL),
+            (ch("a"), Some("\x01"), CTRL),
+            (ch("W"), None, CTRL_SHIFT),
+            (ch("0"), None, CTRL),
+            (named(NamedKey::ArrowRight), None, CTRL_SHIFT),
+            (named(NamedKey::Enter), Some("\r"), CTRL),
+            (named(NamedKey::ArrowLeft), None, alt),
+            (ch("x"), Some("x"), alt),
+            (named(NamedKey::Backspace), Some("\x08"), CTRL),
+        ] {
+            assert_eq!(
+                rename_input(&key, text, mods),
+                Ignore,
+                "{key:?} with {mods:?}"
+            );
+        }
+
+        for (key, mods) in [
+            (named(NamedKey::Tab), CTRL),
+            (named(NamedKey::Tab), CTRL_SHIFT),
+            (ch("T"), CTRL_SHIFT),
+            (ch("B"), CTRL_SHIFT),
+            (ch("2"), CTRL),
+            (named(NamedKey::PageUp), CTRL_SHIFT),
+            (ch("P"), CTRL_SHIFT),
+            (ch("p"), CTRL_SHIFT),
+        ] {
+            assert_eq!(
+                rename_input(&key, None, mods),
+                Leave,
+                "{key:?} with {mods:?} still has to run"
+            );
+        }
+        assert_eq!(rename_input(&ch("p"), Some("\x10"), CTRL), Ignore);
+    }
+
+    #[test]
+    fn every_entry_of_the_tab_menu_runs_the_action_its_label_names() {
+        let items = tab_menu_items();
+        assert_eq!(items, [(1, "Rename tab"), (2, "Close tab")]);
+        let picks: Vec<Option<TabMenu>> = items.iter().map(|(id, _)| tab_menu_pick(*id)).collect();
+        assert_eq!(picks, [Some(TabMenu::Rename), Some(TabMenu::Close)]);
+
+        assert_eq!(tab_menu_pick(0), None, "the menu was dismissed");
+        assert_eq!(tab_menu_pick(3), None);
+        assert_eq!(tab_menu_pick(u32::MAX), None);
+    }
+
+    #[test]
+    fn a_right_click_opens_the_tab_menu_only_on_a_tab() {
+        assert_eq!(tab_menu_row(Hit::Row(3)), Some(3));
+        assert_eq!(tab_menu_row(Hit::Row(0)), Some(0));
+        assert_eq!(
+            tab_menu_row(Hit::Close(2)),
+            Some(2),
+            "the cross is part of its row"
+        );
+        for elsewhere in [
+            Hit::Content,
+            Hit::Edge,
+            Hit::NewTab,
+            Hit::Toggle,
+            Hit::Blank,
+        ] {
+            assert_eq!(tab_menu_row(elsewhere), None, "{elsewhere:?}");
+        }
+    }
+
+    #[test]
+    fn a_second_click_renames_only_when_it_is_quick_and_on_the_same_row() {
+        let first = Instant::now();
+        let soon = first + DOUBLE_CLICK - Duration::from_millis(1);
+        assert!(is_double_click(Some((first, 2)), soon, 2));
+        assert!(is_double_click(Some((first, 0)), first, 0));
+        assert!(!is_double_click(None, first, 2), "the first click");
+        assert!(
+            !is_double_click(Some((first, 2)), first + DOUBLE_CLICK, 2),
+            "too slow"
+        );
+        assert!(!is_double_click(Some((first, 1)), soon, 2), "another row");
+    }
+
+    #[test]
+    fn the_tab_shortcuts_map_to_their_actions() {
+        for t in ["t", "T"] {
+            assert_eq!(tab_key(&ch(t), CTRL_SHIFT), Some(TabKey::New), "{t}");
+        }
+        for b in ["b", "B"] {
+            assert_eq!(
+                tab_key(&ch(b), CTRL_SHIFT),
+                Some(TabKey::ToggleSidebar),
+                "{b}"
+            );
+        }
+        assert_eq!(tab_key(&named(NamedKey::Tab), CTRL), Some(TabKey::Next));
+        assert_eq!(
+            tab_key(&named(NamedKey::Tab), CTRL_SHIFT),
+            Some(TabKey::Previous)
+        );
+        assert_eq!(
+            tab_key(&named(NamedKey::PageUp), CTRL_SHIFT),
+            Some(TabKey::MoveUp)
+        );
+        assert_eq!(
+            tab_key(&named(NamedKey::PageDown), CTRL_SHIFT),
+            Some(TabKey::MoveDown)
+        );
+        for n in 1..=9usize {
+            assert_eq!(
+                tab_key(&ch(&n.to_string()), CTRL),
+                Some(TabKey::GoTo(n - 1)),
+                "Ctrl+{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tab_shortcuts_leave_every_other_shortcut_alone() {
+        for mods in [CTRL, CTRL_SHIFT] {
+            for key in ["c", "v", "p", "w", "C", "V", "P", "W", "+", "=", "-", "0"] {
+                assert_eq!(tab_key(&ch(key), mods), None, "{key} with {mods:?}");
+            }
+            for arrow in [
+                NamedKey::ArrowLeft,
+                NamedKey::ArrowRight,
+                NamedKey::ArrowUp,
+                NamedKey::ArrowDown,
+            ] {
+                assert_eq!(tab_key(&named(arrow), mods), None, "{arrow:?}");
+            }
+        }
+        for key in [NamedKey::PageUp, NamedKey::PageDown] {
+            assert_eq!(tab_key(&named(key), SHIFT), None, "Shift+{key:?} scrolls");
+            assert_eq!(tab_key(&named(key), CTRL), None, "Ctrl+{key:?}");
+        }
+        assert_eq!(tab_key(&ch("t"), CTRL), None, "Ctrl+T is the shell's");
+        assert_eq!(tab_key(&ch("b"), CTRL), None, "Ctrl+B is the shell's");
+        assert_eq!(tab_key(&ch("1"), CTRL_SHIFT), None);
+        assert_eq!(tab_key(&ch("12"), CTRL), None);
+        assert_eq!(tab_key(&ch("x"), CTRL), None);
+    }
+
+    #[test]
+    fn nothing_is_a_tab_shortcut_without_ctrl_or_with_alt() {
+        let keys = [
+            ch("t"),
+            ch("b"),
+            ch("1"),
+            named(NamedKey::Tab),
+            named(NamedKey::PageUp),
+            named(NamedKey::PageDown),
+        ];
+        for key in &keys {
+            for mods in [NONE, SHIFT] {
+                assert_eq!(tab_key(key, mods), None, "{key:?} with {mods:?}");
+            }
+            for shift in [false, true] {
+                let alt_gr = Mods {
+                    ctrl: true,
+                    alt: true,
+                    shift,
+                };
+                assert_eq!(tab_key(key, alt_gr), None, "{key:?} with AltGr");
+            }
+        }
+    }
+
+    #[test]
+    fn only_opening_a_tab_and_toggling_the_sidebar_ignore_key_repeat() {
+        assert!(TabKey::New.once_per_press());
+        assert!(TabKey::ToggleSidebar.once_per_press());
+        for held in [
+            TabKey::Next,
+            TabKey::Previous,
+            TabKey::GoTo(3),
+            TabKey::MoveUp,
+            TabKey::MoveDown,
+        ] {
+            assert!(!held.once_per_press(), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn only_what_paints_differently_counts_as_a_hover() {
+        for plain in [Hit::Edge, Hit::Blank, Hit::Content] {
+            assert_eq!(hover_of(plain), Hit::Content, "{plain:?}");
+        }
+        for painted in [Hit::Row(2), Hit::Close(2), Hit::NewTab, Hit::Toggle] {
+            assert_eq!(hover_of(painted), painted);
+        }
+    }
+
+    #[test]
+    fn the_pointer_says_what_a_click_on_the_sidebar_would_do() {
+        assert_eq!(side_cursor(Hit::Edge), CursorIcon::ColResize);
+        for clickable in [Hit::Row(0), Hit::Close(0), Hit::NewTab, Hit::Toggle] {
+            assert_eq!(side_cursor(clickable), CursorIcon::Pointer, "{clickable:?}");
+        }
+        for inert in [Hit::Blank, Hit::Content] {
+            assert_eq!(side_cursor(inert), CursorIcon::Default, "{inert:?}");
+        }
+    }
+
+    #[test]
+    fn the_saved_sidebar_is_clamped_and_defaults_to_expanded() {
+        let state = |width, collapsed| config_file::State {
+            sidebar_width: width,
+            sidebar_collapsed: collapsed,
+            ..Default::default()
+        };
+        assert_eq!(sidebar_from(&state(None, None)), Sidebar::default());
+        assert_eq!(
+            sidebar_from(&state(Some(300), Some(true))),
+            Sidebar {
+                width: 300.0,
+                collapsed: true,
+            }
+        );
+        assert_eq!(
+            sidebar_from(&state(Some(5), Some(false))).width,
+            layout::tabs::MIN_WIDTH
+        );
+        assert_eq!(
+            sidebar_from(&state(Some(90_000), None)).width,
+            layout::tabs::MAX_WIDTH
+        );
+    }
 
     #[test]
     fn an_unreadable_and_an_unparsable_font_both_fall_back() {

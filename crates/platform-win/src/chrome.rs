@@ -33,17 +33,18 @@ pub fn set_opacity(hwnd: HWND, alpha: u8) {
     }
 }
 
+fn wide(s: &str) -> Vec<u16> {
+    std::os::windows::ffi::OsStrExt::encode_wide(std::ffi::OsStr::new(s))
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 /// Native modal confirmation. Returns true when the user chose to continue.
 pub fn confirm(hwnd: HWND, title: &str, body: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
     };
 
-    let wide = |s: &str| {
-        std::os::windows::ffi::OsStrExt::encode_wide(std::ffi::OsStr::new(s))
-            .chain(std::iter::once(0))
-            .collect::<Vec<u16>>()
-    };
     let body = wide(body);
     let title = wide(title);
 
@@ -57,6 +58,44 @@ pub fn confirm(hwnd: HWND, title: &str, body: &str) -> bool {
         )
     };
     answer == IDYES
+}
+
+// 0 is TrackPopupMenu's "nothing picked", so no item may use it as an id.
+pub fn popup_menu(hwnd: HWND, items: &[(u32, &str)]) -> u32 {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_STRING, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    };
+
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return 0;
+        }
+        for (id, label) in items {
+            let label = wide(label);
+            AppendMenuW(menu, MF_STRING, *id as usize, label.as_ptr());
+        }
+        let mut at = POINT { x: 0, y: 0 };
+        let picked = if GetCursorPos(&mut at) == 0 {
+            0
+        } else {
+            // Without TPM_RETURNCMD the pick is posted as a WM_COMMAND, which
+            // winit never hands to the app.
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                at.x,
+                at.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            )
+        };
+        DestroyMenu(menu);
+        picked as u32
+    }
 }
 
 /// Half-period of the caret blink, as configured in Windows. `None` when the

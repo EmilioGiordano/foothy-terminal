@@ -30,6 +30,7 @@ pub enum Action {
     ZoomOut,
     ResetZoom,
     ScrollToTop,
+    RenameTab,
 }
 
 impl Action {
@@ -47,7 +48,8 @@ impl Action {
             | Action::ZoomIn
             | Action::ZoomOut
             | Action::ResetZoom
-            | Action::ScrollToTop => None,
+            | Action::ScrollToTop
+            | Action::RenameTab => None,
         }
     }
 }
@@ -102,7 +104,7 @@ pub struct Row<'a> {
     pub theme: Option<usize>,
 }
 
-const COMMANDS: [(Action, &str, &str); 11] = [
+const COMMANDS: [(Action, &str, &str); 12] = [
     (Action::SelectTheme, "Select theme...", ""),
     (Action::SelectPromptStyle, "Select prompt style...", ""),
     (Action::SplitRight, "Split right", "Ctrl+Shift+Right"),
@@ -114,6 +116,7 @@ const COMMANDS: [(Action, &str, &str); 11] = [
     (Action::ZoomOut, "Zoom out", "Ctrl+Minus"),
     (Action::ResetZoom, "Reset zoom", "Ctrl+0"),
     (Action::ScrollToTop, "Scroll to top", "Shift+Home"),
+    (Action::RenameTab, "Rename tab", ""),
 ];
 
 const STYLES: [(ChipStyle, &str, &str); 2] = [
@@ -601,6 +604,15 @@ mod tests {
         assert_eq!(p.key(Key::Home), Outcome::Stay);
         assert_eq!(p.key(Key::End), Outcome::Stay);
         assert_eq!(p.wheel(true), Outcome::Stay);
+    }
+
+    #[test]
+    fn rename_tab_is_a_command_that_runs() {
+        let mut p = commands(many(3), None);
+        type_str(&mut p, "rename");
+        assert_eq!(labels(&p, 50), ["Rename tab"]);
+        assert_eq!(p.key(Key::Enter), Outcome::Run(Action::RenameTab));
+        assert_eq!(p.mode(), Mode::Commands);
     }
 
     #[test]

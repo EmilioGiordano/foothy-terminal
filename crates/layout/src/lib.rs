@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+pub mod tabs;
+
 /// The divider under a point, if any.
 ///
 /// Hit areas overlap where an inner branch meets an outer one; the smaller
