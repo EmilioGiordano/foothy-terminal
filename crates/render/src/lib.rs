@@ -20,6 +20,8 @@ pub enum CursorLook {
 pub const MIN_FONT_PX: f32 = 6.0;
 pub const MAX_FONT_PX: f32 = 72.0;
 const FALLBACK_FONT_PX: f32 = 16.0;
+const SMALL_SCALE: f32 = 0.8;
+const SMALL_CACHE_CAP: usize = 512;
 
 /// Every size entering fontdue goes through here: a negative or huge `scale`
 /// aborts the process, and NaN survives the clamp to die at rasterisation.
@@ -150,6 +152,64 @@ struct Glyph {
     coverage: Vec<u8>,
 }
 
+fn sprite(c: char, font: &Font, cell_w: usize, cell_h: usize, baseline: i32) -> Option<Glyph> {
+    if font.lookup_glyph_index(c) != 0 {
+        return None;
+    }
+    // The blit offsets by `baseline - top`, so this lands the sprite on the
+    // cell origin and lets it fill the cell.
+    builtin::coverage(c, cell_w, cell_h).map(|coverage| Glyph {
+        width: cell_w,
+        height: cell_h,
+        left: 0,
+        top: baseline,
+        coverage,
+    })
+}
+
+fn outline(c: char, font: &Font, px: f32) -> Glyph {
+    let (m, coverage) = font.rasterize(c, px);
+    Glyph {
+        width: m.width,
+        height: m.height,
+        left: m.xmin,
+        top: m.height as i32 + m.ymin,
+        coverage,
+    }
+}
+
+struct SmallFace {
+    px: f32,
+    cell_w: usize,
+    cell_h: usize,
+    baseline: i32,
+    glyphs: HashMap<char, Glyph>,
+}
+
+impl SmallFace {
+    fn of(font: &Font, cell_px: f32) -> Option<Self> {
+        let px = sane_px(cell_px * SMALL_SCALE);
+        let (cell_w, cell_h, baseline) = metrics(font, px)?;
+        Some(Self {
+            px,
+            cell_w,
+            cell_h,
+            baseline,
+            glyphs: HashMap::new(),
+        })
+    }
+
+    fn glyph(&mut self, font: &Font, c: char) -> &Glyph {
+        if self.glyphs.len() >= SMALL_CACHE_CAP && !self.glyphs.contains_key(&c) {
+            self.glyphs.clear();
+        }
+        let (px, cell_w, cell_h, baseline) = (self.px, self.cell_w, self.cell_h, self.baseline);
+        self.glyphs.entry(c).or_insert_with(|| {
+            sprite(c, font, cell_w, cell_h, baseline).unwrap_or_else(|| outline(c, font, px))
+        })
+    }
+}
+
 pub struct Renderer {
     font: Font,
     px: f32,
@@ -161,6 +221,7 @@ pub struct Renderer {
     line_thickness: usize,
     palette: [u32; 256],
     glyphs: HashMap<u32, Glyph>,
+    small: SmallFace,
     pad: usize,
     fg: u32,
     bg: u32,
@@ -182,6 +243,8 @@ impl Renderer {
         let (cell_w, cell_h, baseline) = metrics(&font, px)
             .ok_or_else(|| anyhow::anyhow!("font has no horizontal line metrics"))?;
         let (underline_y, strikeout_y, line_thickness) = line_metrics(px, baseline, cell_h);
+        let small = SmallFace::of(&font, px)
+            .ok_or_else(|| anyhow::anyhow!("font has no horizontal line metrics"))?;
 
         Ok(Self {
             font,
@@ -194,6 +257,7 @@ impl Renderer {
             line_thickness,
             palette: *palette,
             glyphs: HashMap::new(),
+            small,
             pad: 0,
             fg: DEFAULT_FG,
             bg: DEFAULT_BG,
@@ -203,6 +267,10 @@ impl Renderer {
 
     pub fn cell_size(&self) -> (usize, usize) {
         (self.cell_w, self.cell_h)
+    }
+
+    pub fn small_cell_size(&self) -> (usize, usize) {
+        (self.small.cell_w, self.small.cell_h)
     }
 
     pub fn font_size(&self) -> f32 {
@@ -219,7 +287,11 @@ impl Renderer {
         let Some((cell_w, cell_h, baseline)) = metrics(&self.font, px) else {
             return false;
         };
+        let Some(small) = SmallFace::of(&self.font, px) else {
+            return false;
+        };
         let (underline_y, strikeout_y, line_thickness) = line_metrics(px, baseline, cell_h);
+        self.small = small;
         self.px = px;
         self.cell_w = cell_w;
         self.cell_h = cell_h;
@@ -276,6 +348,35 @@ impl Renderer {
                 self.blit(buf, width, height, pen, y, ch, 0, fg, bg);
             }
             pen += self.cell_w;
+        }
+        pen
+    }
+
+    /// Returns the x the pen stopped at.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_small(
+        &mut self,
+        buf: &mut [u32],
+        width: usize,
+        height: usize,
+        x: usize,
+        y: usize,
+        max_w: usize,
+        text: &str,
+        fg: u32,
+        bg: u32,
+    ) -> usize {
+        let (step, baseline) = (self.small.cell_w, self.small.baseline);
+        let mut pen = x;
+        for ch in text.chars() {
+            if pen + step > x + max_w || pen + step > width {
+                break;
+            }
+            if ch != ' ' {
+                let g = self.small.glyph(&self.font, ch);
+                paint(buf, width, height, pen, y, baseline, g, fg, bg);
+            }
+            pen += step;
         }
         pen
     }
@@ -387,33 +488,14 @@ impl Renderer {
         match self.glyphs.entry(glyph_key(c, style)) {
             Entry::Occupied(hit) => hit.into_mut(),
             Entry::Vacant(slot) => {
-                let glyph = if font.lookup_glyph_index(c) == 0
-                    && let Some(coverage) = builtin::coverage(c, cell_w, cell_h)
-                {
-                    // The blit offsets by `baseline - top`, so this lands the
-                    // sprite on the cell origin and lets it fill the cell.
-                    Glyph {
-                        width: cell_w,
-                        height: cell_h,
-                        left: 0,
-                        top: baseline,
-                        coverage,
-                    }
-                } else {
-                    let (m, coverage) = font.rasterize(c, px);
-                    let plain = Glyph {
-                        width: m.width,
-                        height: m.height,
-                        left: m.xmin,
-                        top: m.height as i32 + m.ymin,
-                        coverage,
-                    };
+                let glyph = sprite(c, font, cell_w, cell_h, baseline).unwrap_or_else(|| {
+                    let plain = outline(c, font, px);
                     if style != 0 && !is_line_art(c) {
                         restyle(&plain, style, px, cell_w)
                     } else {
                         plain
                     }
-                };
+                });
                 slot.insert(glyph)
             }
         }
@@ -670,23 +752,38 @@ impl Renderer {
     ) {
         let baseline = self.baseline;
         let g = self.glyph(ch, style);
-        for gy in 0..g.height {
-            let y = y0 as i32 + baseline - g.top + gy as i32;
-            if y < 0 || y as usize >= height {
+        paint(buf, width, height, x0, y0, baseline, g, fg, bg);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+    baseline: i32,
+    g: &Glyph,
+    fg: u32,
+    bg: u32,
+) {
+    for gy in 0..g.height {
+        let y = y0 as i32 + baseline - g.top + gy as i32;
+        if y < 0 || y as usize >= height {
+            continue;
+        }
+        for gx in 0..g.width {
+            let x = x0 as i32 + g.left + gx as i32;
+            if x < 0 || x as usize >= width {
                 continue;
             }
-            for gx in 0..g.width {
-                let x = x0 as i32 + g.left + gx as i32;
-                if x < 0 || x as usize >= width {
-                    continue;
-                }
-                let a = g.coverage[gy * g.width + gx];
-                if a == 0 {
-                    continue;
-                }
-                let idx = y as usize * width + x as usize;
-                buf[idx] = blend(bg, fg, a);
+            let a = g.coverage[gy * g.width + gx];
+            if a == 0 {
+                continue;
             }
+            let idx = y as usize * width + x as usize;
+            buf[idx] = blend(bg, fg, a);
         }
     }
 }
@@ -1759,6 +1856,192 @@ mod tests {
         assert_eq!(
             r.resolve(Color::Named(NamedColor::Foreground), DEFAULT_FG),
             0x0011_1111
+        );
+    }
+
+    const TEXT_W: usize = 600;
+    const TEXT_H: usize = 240;
+    const TEXT_AT: (usize, usize) = (20, 60);
+
+    fn cell_text(r: &mut Renderer, text: &str) -> Vec<u32> {
+        let mut buf = vec![DEFAULT_BG; TEXT_W * TEXT_H];
+        let (x, y) = TEXT_AT;
+        r.draw_text(
+            &mut buf, TEXT_W, TEXT_H, x, y, TEXT_W, text, DEFAULT_FG, DEFAULT_BG,
+        );
+        buf
+    }
+
+    fn small_text(r: &mut Renderer, text: &str) -> Vec<u32> {
+        let mut buf = vec![DEFAULT_BG; TEXT_W * TEXT_H];
+        let (x, y) = TEXT_AT;
+        r.draw_text_small(
+            &mut buf, TEXT_W, TEXT_H, x, y, TEXT_W, text, DEFAULT_FG, DEFAULT_BG,
+        );
+        buf
+    }
+
+    fn ink_rows(buf: &[u32]) -> (usize, usize) {
+        let inked = |y: &usize| {
+            buf[y * TEXT_W..(y + 1) * TEXT_W]
+                .iter()
+                .any(|p| *p != DEFAULT_BG)
+        };
+        let top = (0..TEXT_H).find(inked).expect("nothing was drawn");
+        let bottom = (0..TEXT_H).rev().find(inked).unwrap();
+        (top, bottom)
+    }
+
+    #[test]
+    fn the_small_face_is_a_fifth_smaller_than_the_cell_face() {
+        let bytes = font_bytes();
+        for px in [12.0, 16.0, 24.0, 32.0, 72.0] {
+            let mut r = Renderer::new(&bytes, px, &test_palette()).unwrap();
+            let (cw, ch) = r.cell_size();
+            let (sw, sh) = r.small_cell_size();
+            assert!(sw < cw && sh < ch, "{px}px: {sw}x{sh} against {cw}x{ch}");
+
+            let tall = |buf: &[u32]| {
+                let (top, bottom) = ink_rows(buf);
+                bottom + 1 - top
+            };
+            let cell = tall(&cell_text(&mut r, "H"));
+            let small = tall(&small_text(&mut r, "H"));
+            assert!(small < cell, "{px}px: an H {small} tall against {cell}");
+            let ratio = small as f32 / cell as f32;
+            assert!(
+                (ratio - SMALL_SCALE).abs() < 0.1,
+                "{px}px: an H {small} tall against {cell}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_small_face_stops_at_the_minimum_font_size() {
+        let r = Renderer::new(&font_bytes(), MIN_FONT_PX, &test_palette()).unwrap();
+        assert_eq!(r.small_cell_size(), r.cell_size());
+    }
+
+    #[test]
+    fn the_small_face_follows_the_zoom() {
+        let mut r = renderer();
+        let size_before = r.small_cell_size();
+        let before = small_text(&mut r, "Hg");
+
+        assert!(r.set_font_size(32.0));
+        let mut unused = renderer();
+        assert!(unused.set_font_size(32.0));
+        assert_ne!(r.small_cell_size(), size_before);
+        assert_eq!(r.small_cell_size(), unused.small_cell_size());
+        let zoomed = small_text(&mut r, "Hg");
+        assert!(zoomed != before, "the glyphs kept their old size");
+        assert!(
+            zoomed == small_text(&mut unused, "Hg"),
+            "a glyph cached before the zoom was drawn after it"
+        );
+    }
+
+    #[test]
+    fn small_text_and_cell_text_never_serve_each_other_a_glyph() {
+        let cell = cell_text(&mut renderer(), "Hg");
+        let small = small_text(&mut renderer(), "Hg");
+        assert!(
+            cell != small,
+            "the two faces must differ for this to prove anything"
+        );
+
+        let mut r = renderer();
+        small_text(&mut r, "Hg");
+        assert!(r.glyphs.is_empty(), "small text filled the cell cache");
+        assert!(
+            cell_text(&mut r, "Hg") == cell,
+            "cell text after small text"
+        );
+        assert!(small_text(&mut r, "Hg") == small);
+
+        let mut r = renderer();
+        cell_text(&mut r, "Hg");
+        assert!(
+            r.small.glyphs.is_empty(),
+            "cell text filled the small cache"
+        );
+        assert!(
+            small_text(&mut r, "Hg") == small,
+            "small text after cell text"
+        );
+        assert!(cell_text(&mut r, "Hg") == cell);
+    }
+
+    #[test]
+    fn draw_text_small_stops_at_max_width_and_at_the_buffer_edge() {
+        let mut r = renderer();
+        let (sw, sh) = r.small_cell_size();
+        let (w, h) = (sw * 20, sh * 3);
+        let draw = |r: &mut Renderer, x: usize, max_w: usize| {
+            let mut buf = vec![DEFAULT_BG; w * h];
+            let pen = r.draw_text_small(
+                &mut buf,
+                w,
+                h,
+                x,
+                0,
+                max_w,
+                "XXXXXXXXXX",
+                DEFAULT_FG,
+                DEFAULT_BG,
+            );
+            (buf, pen)
+        };
+        let inked = |buf: &[u32], from: usize, to: usize| {
+            (0..h).any(|y| (from..to).any(|x| buf[y * w + x] != DEFAULT_BG))
+        };
+
+        let (buf, pen) = draw(&mut r, sw, 4 * sw - 1);
+        assert_eq!(pen, 4 * sw, "three letters fit, the fourth does not");
+        assert!(inked(&buf, 3 * sw, 4 * sw), "the third letter is missing");
+        assert!(!inked(&buf, 4 * sw, w), "wrote past max_w");
+
+        let (buf, pen) = draw(&mut r, w - 2 * sw - 1, w);
+        assert_eq!(pen, w - 1, "two letters fit before the buffer ends");
+        assert!(
+            inked(&buf, w - sw - 1, w - 1),
+            "the second letter is missing"
+        );
+    }
+
+    #[test]
+    fn small_text_keeps_its_ink_inside_its_own_line() {
+        let bytes = font_bytes();
+        for px in [12.0, 16.0, 24.0, 32.0] {
+            let mut r = Renderer::new(&bytes, px, &test_palette()).unwrap();
+            let (_, sh) = r.small_cell_size();
+            let (top, bottom) = ink_rows(&small_text(&mut r, "Hg|jpqy_(){}[]`^Q@"));
+            assert!(
+                top >= TEXT_AT.1 && bottom < TEXT_AT.1 + sh,
+                "{px}px: ink on rows {top}..={bottom}, the line is {}..{}",
+                TEXT_AT.1,
+                TEXT_AT.1 + sh
+            );
+        }
+    }
+
+    #[test]
+    fn the_small_glyph_cache_is_bounded() {
+        let mut r = renderer();
+        let first = small_text(&mut r, "H");
+        let (sw, sh) = r.small_cell_size();
+        let mut buf = vec![DEFAULT_BG; sw * sh];
+        let mut peak = 0;
+        for c in ('\u{4e00}'..).take(SMALL_CACHE_CAP * 2 + 7) {
+            let mut one = [0u8; 4];
+            let text = c.encode_utf8(&mut one);
+            r.draw_text_small(&mut buf, sw, sh, 0, 0, sw, text, DEFAULT_FG, DEFAULT_BG);
+            peak = peak.max(r.small.glyphs.len());
+        }
+        assert_eq!(peak, SMALL_CACHE_CAP);
+        assert!(
+            small_text(&mut r, "H") == first,
+            "a glyph dropped from the cache came back different"
         );
     }
 }
