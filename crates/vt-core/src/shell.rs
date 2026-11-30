@@ -15,8 +15,8 @@ pub(crate) struct Marks {
 
 const CMD: &[u8] = b"cmd=";
 
-/// What a `cmd=` option may carry. A command line is a program's to print, so
-/// the cap is what keeps one from filling a tab row with its own text.
+/// A program can print this sequence too, so the cap is what keeps one from
+/// filling a tab row with its own text.
 const MAX_COMMAND: usize = 128;
 
 impl Marks {

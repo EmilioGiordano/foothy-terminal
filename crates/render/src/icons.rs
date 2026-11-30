@@ -65,7 +65,6 @@ fn inside(mask: Mask, x: f32, y: f32) -> bool {
     }
 }
 
-/// Eight spokes from the centre, four on the axes and four between them.
 fn claude(x: f32, y: f32) -> bool {
     for i in 0..8 {
         let angle = i as f32 * std::f32::consts::FRAC_PI_4;
@@ -188,8 +187,8 @@ fn ring(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> bool {
     (d - r).abs() <= STROKE / 2.0
 }
 
-/// Distance from a point to a segment, against half the stroke: the ends come
-/// out round, which is what the board draws.
+/// Distance from a point to a segment, against half the stroke width: the ends
+/// come out round.
 fn segment(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32) -> bool {
     let (dx, dy) = (x1 - x0, y1 - y0);
     let len2 = dx * dx + dy * dy;

@@ -295,7 +295,6 @@ impl Geometry {
         Rect::new(x, row.y + INSET, w, self.cell.1)
     }
 
-    /// Beside the icon when the sidebar is open, under it in the rail.
     pub fn title(&self, row: Rect) -> Rect {
         if self.collapsed {
             let y = row.y + INSET + self.cell.1 + ICON_GAP;

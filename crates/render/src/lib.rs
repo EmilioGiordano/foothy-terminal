@@ -285,7 +285,6 @@ impl Renderer {
         pen
     }
 
-    /// Paints a synthesised icon into `area`, inked `fg` over `bg`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_mask(
         &mut self,
@@ -315,8 +314,8 @@ impl Renderer {
         }
     }
 
-    /// Text shrunk to fit `area` and centred in it. Nothing is drawn outside
-    /// the rectangle: this runs inside an icon cell no wider than two cells.
+    /// Centred in `area` and never drawn outside it: what will not fit at the
+    /// smallest size is clipped.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_fitted(
         &mut self,

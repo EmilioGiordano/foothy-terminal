@@ -22,7 +22,6 @@ const NEW_TAB_KEYS: &str = "Ctrl+Shift+T";
 const COLLAPSE: &str = "Collapse";
 const COLLAPSE_KEYS: &str = "Ctrl+Shift+B";
 const KEYS_GAP: usize = 2;
-/// How much of the name a rail row shows.
 const RAIL_NAME: usize = 8;
 
 /// Claude's own, the only icon that does not follow the sidebar's ink.

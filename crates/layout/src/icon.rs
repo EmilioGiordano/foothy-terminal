@@ -37,8 +37,6 @@ pub fn command_name(command: &str) -> &str {
     }
 }
 
-/// The first rule that matches wins: Claude, a known agent, any other running
-/// command, then where the shell sits.
 pub fn pick(command: Option<&str>, place: Place) -> Icon {
     let Some(name) = command.map(command_name).filter(|n| !n.is_empty()) else {
         return Icon::Place(place);
