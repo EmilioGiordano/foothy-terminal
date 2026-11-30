@@ -17,10 +17,15 @@ fn px(v: f32) -> usize {
     v.round().max(0.0) as usize
 }
 
-/// The first token, not the command line: that is all the start mark carries.
+// The same predicate the icon uses, or a name that trims to nothing would read
+// as running here and as no command there.
 fn state(item: &Item) -> String {
-    if let Some(command) = item.command {
-        return format!("Running {}", icon::command_name(command));
+    if let Some(name) = item
+        .command
+        .map(icon::command_name)
+        .filter(|n| !n.is_empty())
+    {
+        return format!("Running {name}");
     }
     match item.icon {
         Icon::Place(Place::Repo) => "Git repository",
@@ -157,6 +162,23 @@ mod tests {
         for line in text(&it, 0).iter().skip(2) {
             assert!(line.is_ascii(), "{line:?} is ours to keep ascii");
         }
+    }
+
+    #[test]
+    fn a_name_that_trims_to_nothing_reads_the_same_here_as_on_the_icon() {
+        let place = Place::Folder;
+        let mut it = item("foothy", "", Icon::Place(place));
+        it.command = Some(r#""""#);
+        assert_eq!(
+            icon::pick(it.command, place),
+            Icon::Place(place),
+            "the icon shows no command"
+        );
+        assert_eq!(
+            lines(&it, 0)[1].0,
+            "No command running",
+            "so the tooltip must not say one is running"
+        );
     }
 
     struct Shot {
