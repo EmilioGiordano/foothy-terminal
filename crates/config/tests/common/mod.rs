@@ -36,6 +36,7 @@ pub fn painted(c: &ChromeColors) -> Vec<(&'static str, u32, u32, f64)> {
         ("the title", c.title, c.background, TEXT_FLOOR),
         ("the title", c.title, c.row_hover, TEXT_FLOOR),
         ("the active title", c.title_active, c.row_active, TEXT_FLOOR),
+        ("the tooltip title", c.tip_title, c.background, TEXT_FLOOR),
         ("a button", c.button_text, c.background, TEXT_FLOOR),
         ("a button", c.button_text, c.row_hover, TEXT_FLOOR),
         ("the hovered x", c.close_text, c.close_hover, TEXT_FLOOR),
@@ -52,11 +53,16 @@ pub fn painted(c: &ChromeColors) -> Vec<(&'static str, u32, u32, f64)> {
             MARK_FLOOR,
         ),
     ];
-    for surface in [c.background, c.row_hover, c.row_active] {
+    for surface in [c.background, c.row_hover] {
         out.push(("the path", c.muted, surface, MARK_FLOOR));
         out.push(("the accent", c.accent, surface, MARK_FLOOR));
-        out.push(("the running dot", c.running, surface, MARK_FLOOR));
-        out.push(("the error dot", c.error, surface, MARK_FLOOR));
     }
+    out.push(("the active path", c.muted_active, c.row_active, MARK_FLOOR));
+    out.push((
+        "the active accent",
+        c.accent_active,
+        c.row_active,
+        MARK_FLOOR,
+    ));
     out
 }

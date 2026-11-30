@@ -35,9 +35,12 @@ fn the_shipped_look_derives_exactly_these_colours() {
             row_active: 0x0026_4b5c,
             row_hover: 0x0021_404d,
             accent: 0x005d_c5f8,
+            accent_active: 0x005d_c5f8,
             title_active: 0x00ff_ffff,
             title: 0x00cf_ecf7,
-            muted: 0x0080_97a0,
+            tip_title: 0x00ff_ffff,
+            muted: 0x0077_909a,
+            muted_active: 0x0080_97a0,
             button_text: 0x00a8_c3ce,
             divider: 0x002d_596e,
             close_hover: 0x00b3_4349,
@@ -45,9 +48,7 @@ fn the_shipped_look_derives_exactly_these_colours() {
             header_focused: 0x0026_4b5c,
             header_idle: 0x001a_2f38,
             header_text: 0x00cf_ecf7,
-            header_text_idle: 0x0080_97a0,
-            running: 0x00e3_c401,
-            error: 0x00ff_585c,
+            header_text_idle: 0x0077_909a,
         }
     );
 }
@@ -77,9 +78,6 @@ fn the_shipped_look_stays_within_a_few_levels_of_the_constants_it_replaced() {
             "{role} is {derived:06x}, {off} levels from {was:06x}"
         );
     }
-    assert_eq!(c.running, 0x00e3_c401);
-    let off = apart(c.error, 0x00ff_4d51);
-    assert!(off <= 12, "error is {:06x}, {off} levels off", c.error);
 }
 
 #[test]
@@ -135,24 +133,25 @@ fn a_slot_holding_another_hue_is_passed_over() {
     assert_eq!(colors.palette[9], 0x005f_af5f, "a green bright red");
     let c = chrome_colors(&colors);
     assert_eq!(c.accent, 0x005f_afd7);
-    let [r, g, b] = channels(c.error);
-    assert!(r > g && r > b, "error is {:06x}", c.error);
-
-    let colors = theme("panda", Variant::Dark);
-    assert_eq!(colors.palette[3], 0x0026_ffd4, "a cyan yellow");
-    assert_eq!(chrome_colors(&colors).running, 0x00fe_be7e);
+    let [r, g, b] = channels(c.close_hover);
+    assert!(r > g && r > b, "the close tint is {:06x}", c.close_hover);
 }
 
 #[test]
 fn a_theme_with_no_hue_at_all_still_gets_its_marks() {
     let colors = theme("electrophoretic", Variant::Light);
     let c = chrome_colors(&colors);
-    for (role, mark) in [
-        ("accent", c.accent),
-        ("running", c.running),
-        ("error", c.error),
+    for (role, mark, surfaces) in [
+        ("accent", c.accent, [c.background, c.row_hover]),
+        (
+            "active accent",
+            c.accent_active,
+            [c.row_active, c.row_active],
+        ),
+        ("path", c.muted, [c.background, c.row_hover]),
+        ("active path", c.muted_active, [c.row_active, c.row_active]),
     ] {
-        for surface in [c.background, c.row_hover, c.row_active] {
+        for surface in surfaces {
             let ratio = contrast(mark, surface);
             assert!(ratio >= MARK_FLOOR, "{role} {mark:06x} is {ratio:.2}:1");
         }
@@ -183,7 +182,6 @@ fn an_ink_that_already_reads_is_left_alone() {
     assert!(contrast(colors.foreground, c.row_hover) >= TEXT_FLOOR);
     assert_eq!(c.title, colors.foreground);
     assert_eq!(c.accent, colors.palette[12]);
-    assert_eq!(c.running, colors.palette[3]);
 }
 
 #[test]
@@ -304,6 +302,20 @@ fn ink_derived_over_an_overridden_surface_still_reads() {
         },
         ChromeOverrides {
             sidebar_active: Some(0x0000_0000),
+            ..Default::default()
+        },
+        // A light active row on a dark theme: no one ink reads on it and on
+        // the resting rows, so every role painted on a row needs its own.
+        ChromeOverrides {
+            sidebar_active: Some(0x00e0_e0e0),
+            ..Default::default()
+        },
+        ChromeOverrides {
+            sidebar_active: Some(0x00c0_c0c0),
+            ..Default::default()
+        },
+        ChromeOverrides {
+            sidebar_active: Some(0x00ff_ffff),
             ..Default::default()
         },
     ] {
