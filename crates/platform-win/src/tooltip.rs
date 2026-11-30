@@ -7,6 +7,7 @@ use render::Renderer;
 
 use crate::logo::Logos;
 use crate::sidebar::{self, Glyphs, Item};
+use config::ChromeColors;
 
 pub const DELAY: Duration = Duration::from_millis(500);
 const MAX_COLS: usize = 48;
@@ -36,14 +37,14 @@ fn state(item: &Item) -> String {
     .to_string()
 }
 
-fn lines(item: &Item, tab: usize) -> Vec<(String, u32)> {
-    let mut out = vec![(item.title.to_string(), sidebar::TITLE_ACTIVE)];
+fn lines(p: &ChromeColors, item: &Item, tab: usize) -> Vec<(String, u32)> {
+    let mut out = vec![(item.title.to_string(), p.tip_title)];
     if !item.path.is_empty() {
-        out.push((item.path.to_string(), sidebar::MUTED));
+        out.push((item.path.to_string(), p.muted));
     }
-    out.push((state(item), sidebar::TITLE));
+    out.push((state(item), p.title));
     if tab < SHORTCUTS {
-        out.push((format!("Ctrl+{}", tab + 1), sidebar::MUTED));
+        out.push((format!("Ctrl+{}", tab + 1), p.muted));
     }
     out
 }
@@ -57,10 +58,11 @@ pub fn draw(
     tab: usize,
     item: &Item,
     glyphs: &Glyphs,
+    p: &ChromeColors,
     logos: &mut Logos,
 ) {
     let (cw, ch) = r.cell_size();
-    let text = lines(item, tab);
+    let text = lines(p, item, tab);
     let cols = text
         .iter()
         .enumerate()
@@ -74,8 +76,8 @@ pub fn draw(
     };
 
     let area = (px(frame.x), px(frame.y), px(frame.w), px(frame.h));
-    r.fill_area(buf, win.0, win.1, area, sidebar::BACKGROUND);
-    r.outline_area(buf, win.0, win.1, area, sidebar::MUTED, 255);
+    r.fill_area(buf, win.0, win.1, area, p.background);
+    r.outline_area(buf, win.0, win.1, area, p.muted, 255);
 
     let (x, y) = (px(frame.x + TOOLTIP_PAD), px(frame.y + TOOLTIP_PAD));
     let box_icon = (x, y, ICON_COLS * cw, ch);
@@ -86,8 +88,8 @@ pub fn draw(
         win,
         box_icon,
         item.icon,
-        sidebar::icon_color(item.icon, item.active),
-        sidebar::BACKGROUND,
+        sidebar::icon_color(p, item.icon, false),
+        p.background,
         logo.as_deref(),
     );
     for (i, (line, fg)) in text.iter().enumerate() {
@@ -103,7 +105,7 @@ pub fn draw(
             room * cw,
             &shown,
             *fg,
-            sidebar::BACKGROUND,
+            p.background,
         );
     }
 }
@@ -115,6 +117,7 @@ mod tests {
 
     const SENTINEL: u32 = 0x0012_3456;
     const WIN: (usize, usize) = (900, 700);
+    const P: ChromeColors = crate::frame::TEST_CHROME;
 
     fn item<'a>(title: &'a str, path: &'a str, icon: Icon) -> Item<'a> {
         Item {
@@ -131,7 +134,10 @@ mod tests {
     #[test]
     fn a_tooltip_carries_the_title_the_path_the_command_and_the_shortcut() {
         let text = |i: &Item, tab: usize| -> Vec<String> {
-            lines(i, tab).into_iter().map(|(line, _)| line).collect()
+            lines(&P, i, tab)
+                .into_iter()
+                .map(|(line, _)| line)
+                .collect()
         };
         let mut it = item("foothy", r"~\code\foot-terminal", Icon::Claude);
         it.command = Some(r"C:\bin\claude.exe --resume");
@@ -181,7 +187,7 @@ mod tests {
             "the icon shows no command"
         );
         assert_eq!(
-            lines(&it, 0)[1].0,
+            lines(&P, &it, 0)[1].0,
             "No command running",
             "so the tooltip must not say one is running"
         );
@@ -209,8 +215,8 @@ mod tests {
         let geo = geometry(window, sidebar, 3, 0, metrics);
         let glyphs = Glyphs::pick(|c| r.has_glyph(c), 'x');
         let mut buf = vec![SENTINEL; WIN.0 * WIN.1];
-        draw(&mut r, &mut buf, WIN, &geo, tab, item, &glyphs, logos);
-        let text = lines(item, tab);
+        draw(&mut r, &mut buf, WIN, &geo, tab, item, &glyphs, &P, logos);
+        let text = lines(&P, item, tab);
         let cols = text
             .iter()
             .enumerate()
@@ -258,14 +264,11 @@ mod tests {
         );
         assert_eq!(s.count(frame, |p| p == SENTINEL), 0, "a hole in the box");
         let top = Rect::new(frame.x, frame.y, frame.w, 1.0);
-        assert_eq!(s.count(top, |p| p == sidebar::MUTED), px(frame.w), "border");
+        assert_eq!(s.count(top, |c| c == P.muted), px(frame.w), "border");
+        assert!(s.count(frame, |c| c == P.tip_title) > 0, "no title");
+        assert!(s.count(frame, |c| c == P.title) > 0, "no state line");
         assert!(
-            s.count(frame, |p| p == sidebar::TITLE_ACTIVE) > 0,
-            "no title"
-        );
-        assert!(s.count(frame, |p| p == sidebar::TITLE) > 0, "no state line");
-        assert!(
-            s.count(frame, |p| p == sidebar::icon_color(it.icon, it.active)) > 0,
+            s.count(frame, |c| c == sidebar::icon_color(&P, it.icon, false)) > 0,
             "no icon"
         );
     }

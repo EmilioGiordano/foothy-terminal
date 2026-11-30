@@ -1,3 +1,4 @@
+use config::ChromeColors;
 use layout::Rect;
 use layout::icon::{Icon, Place};
 use layout::tabs::{DOT, Geometry, Hit, ICON_GAP, INSET, RAIL_BAR};
@@ -6,16 +7,6 @@ use render::icons::Mask;
 use render::image::Rgba;
 
 use crate::logo::Logos;
-use crate::{CLOSE_HOVER, DIVIDER_COLOR};
-
-pub const BACKGROUND: u32 = 0x001a_2f38;
-pub const ROW_ACTIVE: u32 = 0x0027_4a5c;
-pub const ROW_HOVER: u32 = 0x0021_404e;
-pub const ACCENT: u32 = 0x005d_c5f8;
-pub const TITLE_ACTIVE: u32 = 0x00ff_ffff;
-pub const TITLE: u32 = 0x00cf_ecf7;
-pub const MUTED: u32 = 0x0078_8f99;
-pub const BUTTON_TEXT: u32 = 0x00a9_c3cc;
 
 const DASH: usize = 4;
 const DASH_GAP: usize = 3;
@@ -38,11 +29,11 @@ pub struct Item<'a> {
     pub command: Option<&'a str>,
 }
 
-pub fn icon_color(icon: Icon, active: bool) -> u32 {
+pub fn icon_color(p: &ChromeColors, icon: Icon, active: bool) -> u32 {
     match icon {
         Icon::Claude => CLAUDE_MARK,
-        _ if active => TITLE_ACTIVE,
-        _ => TITLE,
+        _ if active => p.title_active,
+        _ => p.title,
     }
 }
 
@@ -111,6 +102,7 @@ struct Canvas<'a> {
     cw: f32,
     ch: f32,
     glyphs: &'a Glyphs,
+    p: &'a ChromeColors,
     logos: &'a mut Logos,
 }
 
@@ -150,7 +142,7 @@ impl Canvas<'_> {
         let (x, y, side) = (px(r.x), px(r.y), px(r.w));
         let mut fill = |area| {
             self.renderer
-                .fill_area(self.buf, self.w, self.h, area, ACCENT)
+                .fill_area(self.buf, self.w, self.h, area, self.p.accent)
         };
         fill((x + 1, y, side - 2, side));
         fill((x, y + 1, side, side - 2));
@@ -167,7 +159,7 @@ impl Canvas<'_> {
             (self.w, self.h),
             area,
             item.icon,
-            icon_color(item.icon, item.active),
+            icon_color(self.p, item.icon, item.active),
             bg,
             logo.as_deref(),
         );
@@ -205,10 +197,10 @@ impl Canvas<'_> {
     fn row(&mut self, geo: &Geometry, row: Rect, item: &Item, hover: Hit, tab: usize) {
         let close_hovered = hover == Hit::Close(tab);
         let hovered = close_hovered || hover == Hit::Row(tab);
-        let bg = row_background(item, hovered);
+        let bg = row_background(self.p, item, hovered);
         self.fill(row, bg);
         if item.active {
-            self.fill(Rect::new(row.x, row.y, RAIL_BAR, row.h), ACCENT);
+            self.fill(Rect::new(row.x, row.y, RAIL_BAR, row.h), self.p.accent);
         }
         self.icon(geo.icon(row), item, bg);
 
@@ -221,7 +213,11 @@ impl Canvas<'_> {
         } else {
             title.x + title.w
         };
-        let title_fg = if item.active { TITLE_ACTIVE } else { TITLE };
+        let title_fg = if item.active {
+            self.p.title_active
+        } else {
+            self.p.title
+        };
         let title_w = (title_end - text_x).max(0.0);
         match item.cursor {
             None => self.text(text_x, y, title_w, item.title, title_fg, bg),
@@ -233,7 +229,7 @@ impl Canvas<'_> {
                 if cols > 0 {
                     let x = text_x + (cursor - first) as f32 * self.cw;
                     let thick = (self.cw / 8.0).floor().clamp(1.0, 2.0);
-                    self.fill(Rect::new(x, y, thick, self.ch), ACCENT);
+                    self.fill(Rect::new(x, y, thick, self.ch), self.p.accent);
                 }
             }
         }
@@ -245,15 +241,20 @@ impl Canvas<'_> {
         } else {
             path.w
         };
-        self.text(path.x, path.y, path_w, item.path, MUTED, bg);
+        let path_fg = if item.active {
+            self.p.muted_active
+        } else {
+            self.p.muted
+        };
+        self.text(path.x, path.y, path_w, item.path, path_fg, bg);
         if shows_dot {
             self.dot(geo.dot(row));
         }
 
         if shows_close {
             let (fg, back) = if close_hovered {
-                self.fill(close, CLOSE_HOVER);
-                (TITLE_ACTIVE, CLOSE_HOVER)
+                self.fill(close, self.p.close_hover);
+                (self.p.close_text, self.p.close_hover)
             } else {
                 (title_fg, bg)
             };
@@ -263,16 +264,23 @@ impl Canvas<'_> {
     }
 
     fn mini(&mut self, geo: &Geometry, row: Rect, item: &Item, hovered: bool) {
-        let bg = row_background(item, hovered);
+        let bg = row_background(self.p, item, hovered);
         self.fill(row, bg);
         if item.active {
-            self.fill(Rect::new(row.x, row.y, RAIL_BAR, row.h), ACCENT);
+            self.fill(
+                Rect::new(row.x, row.y, RAIL_BAR, row.h),
+                self.p.accent_active,
+            );
         }
         self.icon(geo.icon(row), item, bg);
         if item.activity && !item.active {
             self.dot(geo.dot(row));
         }
-        let fg = if item.active { TITLE_ACTIVE } else { TITLE };
+        let fg = if item.active {
+            self.p.title_active
+        } else {
+            self.p.title
+        };
         let source = if item.title.is_empty() {
             item.path
         } else {
@@ -282,7 +290,11 @@ impl Canvas<'_> {
     }
 
     fn button(&mut self, r: Rect, label: &str, keys: &str, fg: u32, hovered: bool, narrow: bool) {
-        let bg = if hovered { ROW_HOVER } else { BACKGROUND };
+        let bg = if hovered {
+            self.p.row_hover
+        } else {
+            self.p.background
+        };
         self.fill(r, bg);
         let y = r.y + INSET;
         if narrow {
@@ -296,7 +308,7 @@ impl Canvas<'_> {
         let keys_cols = keys.chars().count();
         if self.cols(width) >= label.chars().count() + KEYS_GAP + keys_cols {
             let keys_w = keys_cols as f32 * self.cw;
-            self.text(x + width - keys_w, y, keys_w, keys, MUTED, bg);
+            self.text(x + width - keys_w, y, keys_w, keys, self.p.muted, bg);
         }
     }
 }
@@ -331,13 +343,13 @@ pub fn draw_icon(
     renderer.draw_fitted(buf, win.0, win.1, inner, &text, fg, bg);
 }
 
-fn row_background(item: &Item, hovered: bool) -> u32 {
+fn row_background(p: &ChromeColors, item: &Item, hovered: bool) -> u32 {
     if item.active {
-        ROW_ACTIVE
+        p.row_active
     } else if hovered {
-        ROW_HOVER
+        p.row_hover
     } else {
-        BACKGROUND
+        p.background
     }
 }
 
@@ -350,6 +362,7 @@ pub fn draw(
     items: &[Item],
     hover: Hit,
     glyphs: &Glyphs,
+    p: &ChromeColors,
     logos: &mut Logos,
 ) {
     let (cw, ch) = renderer.cell_size();
@@ -361,9 +374,10 @@ pub fn draw(
         cw: cw as f32,
         ch: ch as f32,
         glyphs,
+        p,
         logos,
     };
-    c.fill(geo.sidebar, BACKGROUND);
+    c.fill(geo.sidebar, p.background);
 
     for (tab, item) in items.iter().enumerate() {
         let Some(row) = geo.row(tab) else {
@@ -388,7 +402,7 @@ pub fn draw(
         geo.new_tab,
         &label,
         NEW_TAB_KEYS,
-        BUTTON_TEXT,
+        p.button_text,
         on_new_tab,
         rail,
     );
@@ -397,8 +411,8 @@ pub fn draw(
     } else {
         format!("{} {COLLAPSE}", glyphs.collapse)
     };
-    c.button(geo.toggle, &label, COLLAPSE_KEYS, MUTED, on_toggle, rail);
-    c.dashed(geo.new_tab, DIVIDER_COLOR);
+    c.button(geo.toggle, &label, COLLAPSE_KEYS, p.muted, on_toggle, rail);
+    c.dashed(geo.new_tab, p.divider);
 
     if geo.sidebar.w >= 1.0 {
         let border = Rect::new(
@@ -407,7 +421,7 @@ pub fn draw(
             1.0,
             geo.sidebar.h,
         );
-        c.fill(border, DIVIDER_COLOR);
+        c.fill(border, p.divider);
     }
 }
 
@@ -429,6 +443,7 @@ pub fn draw_drag(
     items: &[Item],
     drag: &Drag,
     glyphs: &Glyphs,
+    p: &ChromeColors,
     logos: &mut Logos,
 ) {
     let Some(item) = items.get(drag.tab) else {
@@ -443,10 +458,11 @@ pub fn draw_drag(
         cw: cw as f32,
         ch: ch as f32,
         glyphs,
+        p,
         logos,
     };
     if let Some(home) = geo.row(drag.tab) {
-        c.fill(home, BACKGROUND);
+        c.fill(home, p.background);
     }
     if geo.collapsed {
         c.mini(geo, drag.row, item, true);
@@ -454,7 +470,7 @@ pub fn draw_drag(
         c.row(geo, drag.row, item, Hit::Row(drag.tab), drag.tab);
     }
     if let Some(line) = drag.line {
-        c.fill(line, ACCENT);
+        c.fill(line, p.accent);
     }
 }
 
@@ -465,6 +481,20 @@ mod tests {
 
     const SENTINEL: u32 = 0x0012_3456;
     const WIN: (usize, usize) = (900, 700);
+    const P: ChromeColors = crate::frame::TEST_CHROME;
+    const BACKGROUND: u32 = P.background;
+    const ROW_ACTIVE: u32 = P.row_active;
+    const ROW_HOVER: u32 = P.row_hover;
+    const ACCENT: u32 = P.accent;
+    const ACCENT_ACTIVE: u32 = P.accent_active;
+    const TITLE_ACTIVE: u32 = P.title_active;
+    const TITLE: u32 = P.title;
+    const MUTED: u32 = P.muted;
+    const MUTED_ACTIVE: u32 = P.muted_active;
+    const BUTTON_TEXT: u32 = P.button_text;
+    const DIVIDER_COLOR: u32 = P.divider;
+    const CLOSE_HOVER: u32 = P.close_hover;
+    const CLOSE_TEXT: u32 = P.close_text;
 
     struct Shot {
         buf: Vec<u32>,
@@ -667,6 +697,7 @@ mod tests {
             items,
             hover,
             &glyphs,
+            &P,
             logos,
         );
         Shot {
@@ -721,11 +752,11 @@ mod tests {
             "two icons share a mask: {masks:?}"
         );
 
-        assert_eq!(icon_color(Icon::Claude, false), CLAUDE_MARK);
-        assert_eq!(icon_color(Icon::Claude, true), CLAUDE_MARK);
+        assert_eq!(icon_color(&P, Icon::Claude, false), CLAUDE_MARK);
+        assert_eq!(icon_color(&P, Icon::Claude, true), CLAUDE_MARK);
         for icon in ICONS.into_iter().filter(|i| *i != Icon::Claude) {
-            assert_eq!(icon_color(icon, true), TITLE_ACTIVE, "{icon:?}");
-            assert_eq!(icon_color(icon, false), TITLE, "{icon:?}");
+            assert_eq!(icon_color(&P, icon, true), P.title_active, "{icon:?}");
+            assert_eq!(icon_color(&P, icon, false), P.title, "{icon:?}");
         }
     }
 
@@ -941,9 +972,15 @@ mod tests {
         assert_eq!(s.count(s.title_line(active), |p| p == TITLE), 0);
         assert!(s.count(s.title_line(idle), |p| p == TITLE) > 0);
         assert_eq!(s.count(s.title_line(idle), |p| p == TITLE_ACTIVE), 0);
+        assert!(s.count(s.path_line(idle), |p| p == MUTED) > 0);
+        assert!(
+            s.count(s.path_line(active), |p| p == MUTED_ACTIVE) > 0,
+            "the active row takes the ink floored against its own colour"
+        );
+        assert_eq!(s.count(s.path_line(active), |p| p == MUTED), 0);
         for row in [idle, active] {
-            assert!(s.count(s.path_line(row), |p| p == MUTED) > 0);
             assert_eq!(s.count(s.title_line(row), |p| p == MUTED), 0);
+            assert_eq!(s.count(s.title_line(row), |p| p == MUTED_ACTIVE), 0);
         }
     }
 
@@ -1023,7 +1060,7 @@ mod tests {
             s.at(close.x + close.w - 1.0, close.y + close.h - 1.0),
             CLOSE_HOVER
         );
-        assert!(s.count(close, |p| p == TITLE_ACTIVE) > 0, "the x itself");
+        assert!(s.count(close, |p| p == CLOSE_TEXT) > 0, "the x itself");
         assert_eq!(s.bare(s.geo.rows[1]), ROW_HOVER, "only the button is red");
         let (left, _, right, _) = s.margins(close, CLOSE_HOVER);
         assert!(
@@ -1061,6 +1098,7 @@ mod tests {
             items,
             &drag,
             &glyphs,
+            &P,
             &mut Logos::none(),
         );
         s
@@ -1487,8 +1525,11 @@ mod tests {
         let s = shoot(20.0, rail(), &items, Hit::Content);
         let (active, noisy, quiet) = (s.geo.rows[0], s.geo.rows[1], s.geo.rows[2]);
 
-        assert_eq!(s.at(active.x, active.y + 1.0), ACCENT);
-        assert_eq!(s.at(active.x + 1.0, active.y + active.h - 1.0), ACCENT);
+        assert_eq!(s.at(active.x, active.y + 1.0), ACCENT_ACTIVE);
+        assert_eq!(
+            s.at(active.x + 1.0, active.y + active.h - 1.0),
+            ACCENT_ACTIVE
+        );
         assert_eq!(s.at(active.x + 2.0, active.y + 1.0), ROW_ACTIVE);
         assert!(
             s.count(s.icon_cell(active), |p| p == CLAUDE_MARK) > 0,
@@ -1618,5 +1659,28 @@ mod tests {
             px(DOT) * px(DOT) - 4
         );
         assert_eq!(s.bare(s.geo.rows[0]), BACKGROUND);
+    }
+
+    #[test]
+    fn the_buttons_are_lettered_in_the_button_ink_and_their_hints_in_the_muted_one() {
+        let items = [item("HH", true, false)];
+        let label = |r: Rect| Rect::new(r.x + 1.0, r.y + 1.0, r.w * 0.5, r.h - 2.0);
+        let hint = |r: Rect| Rect::new(r.x + r.w * 0.6, r.y + 1.0, r.w * 0.4 - 1.0, r.h - 2.0);
+
+        let s = shoot(16.0, wide(), &items, Hit::Content);
+        let (new_tab, toggle) = (s.geo.new_tab, s.geo.toggle);
+        assert!(s.count(label(new_tab), |p| p == BUTTON_TEXT) > 0);
+        assert_eq!(s.count(label(new_tab), |p| p == MUTED), 0);
+        assert!(s.count(hint(new_tab), |p| p == MUTED) > 0, "no hint");
+        assert_eq!(s.count(hint(new_tab), |p| p == BUTTON_TEXT), 0);
+        assert!(s.count(label(toggle), |p| p == MUTED) > 0);
+        assert!(s.count(hint(toggle), |p| p == MUTED) > 0, "no hint");
+        assert_eq!(s.count(toggle, |p| p == BUTTON_TEXT), 0);
+
+        let s = shoot(20.0, rail(), &items, Hit::Content);
+        assert!(s.count(s.geo.new_tab, |p| p == BUTTON_TEXT) > 0);
+        assert_eq!(s.count(s.geo.new_tab, |p| p == MUTED), 0);
+        assert!(s.count(s.geo.toggle, |p| p == MUTED) > 0);
+        assert_eq!(s.count(s.geo.toggle, |p| p == BUTTON_TEXT), 0);
     }
 }

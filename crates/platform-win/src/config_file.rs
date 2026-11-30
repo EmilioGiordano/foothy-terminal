@@ -1257,4 +1257,125 @@ mod tests {
             Blink::System
         );
     }
+
+    fn levels_apart(a: u32, b: u32) -> u32 {
+        [16, 8, 0]
+            .map(|shift| ((a >> shift) & 0xff).abs_diff((b >> shift) & 0xff))
+            .into_iter()
+            .max()
+            .unwrap()
+    }
+
+    #[test]
+    fn with_no_files_the_chrome_is_the_one_the_constants_used_to_draw() {
+        let c = config::chrome_colors(&load(none, none, none).config.colors);
+        for (role, derived, was) in [
+            ("background", c.background, 0x001a_2f38),
+            ("row_active", c.row_active, 0x0027_4a5c),
+            ("row_hover", c.row_hover, 0x0021_404e),
+            ("accent", c.accent, 0x005d_c5f8),
+            ("title_active", c.title_active, 0x00ff_ffff),
+            ("title", c.title, 0x00cf_ecf7),
+            ("muted", c.muted, 0x0078_8f99),
+            ("button_text", c.button_text, 0x00a9_c3cc),
+            ("divider", c.divider, 0x0031_5a6d),
+            ("close_hover", c.close_hover, 0x00b3_4a4a),
+            ("header_focused", c.header_focused, 0x0027_4a5c),
+            ("header_idle", c.header_idle, 0x001a_2f38),
+            ("header_text", c.header_text, 0x00cf_ecf7),
+            ("header_text_idle", c.header_text_idle, 0x0078_8f99),
+        ] {
+            let off = levels_apart(derived, was);
+            assert!(
+                off <= 8,
+                "{role} is {derived:06x}, {off} levels from {was:06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chrome_colour_follows_the_usual_precedence() {
+        let theme = only(
+            "mine",
+            "[colors-dark]\nbackground=111111\nsidebar-accent=aa0000\nsidebar-text=bb0000\nheader-idle=cc0000\n",
+        );
+        let read = |name: &str| match name {
+            STATE_FILE => Some(
+                "theme=mine\n[colors-dark]\nsidebar-text=00bb00\nheader-idle=00cc00\n".to_string(),
+            ),
+            USER_FILE => Some("[colors-dark]\nheader-idle=0000cc\n".to_string()),
+            _ => None,
+        };
+        let out = load(read, theme, none);
+        assert!(out.problems.is_empty(), "{:?}", out.problems);
+        assert_eq!(out.config.colors.background, 0x0011_1111);
+
+        let chrome = config::chrome_colors(&out.config.colors);
+        assert_eq!(
+            chrome.accent, 0x00aa_0000,
+            "the theme's, nobody overrides it"
+        );
+        assert_eq!(chrome.title, 0x0000_bb00, "state.ini over the theme");
+        assert_eq!(chrome.header_idle, 0x0000_00cc, "foothy.ini over state.ini");
+    }
+
+    #[test]
+    fn previewing_a_theme_keeps_the_users_chrome_colours_and_commits_them() {
+        preview_equals_commit(
+            "chrome",
+            "[colors-dark]\nsidebar-accent=ff8800\n",
+            none,
+            none,
+            "catppuccin-mocha",
+        );
+    }
+
+    #[test]
+    fn a_previewed_theme_recolours_the_chrome_under_the_users_own_overrides() {
+        let user = only(
+            USER_FILE,
+            "[colors-dark]\nsidebar-accent=ff8800\n[colors-light]\nheader-idle=00ff88\n",
+        );
+        let base = load(user, none, none);
+        let before = config::chrome_colors(&base.config.colors);
+        assert_eq!(before.accent, 0x00ff_8800);
+
+        let shown = |name: &str| {
+            let (layer, problems) = theme_layer(name, &none);
+            assert!(problems.is_empty(), "{problems:?}");
+            let cfg = compose(&base.files, layer, &none);
+            (config::chrome_colors(&cfg.colors), cfg)
+        };
+
+        let (nord, cfg) = shown("nord");
+        assert_eq!(cfg.variant, Variant::Dark);
+        assert_eq!(nord.accent, 0x00ff_8800, "the user's accent stays on top");
+        for (role, now, was) in [
+            ("background", nord.background, before.background),
+            ("row_active", nord.row_active, before.row_active),
+            ("row_hover", nord.row_hover, before.row_hover),
+            ("title", nord.title, before.title),
+            ("muted", nord.muted, before.muted),
+            ("button_text", nord.button_text, before.button_text),
+            ("divider", nord.divider, before.divider),
+            ("header_focused", nord.header_focused, before.header_focused),
+            ("header_idle", nord.header_idle, before.header_idle),
+            ("header_text", nord.header_text, before.header_text),
+        ] {
+            assert_ne!(now, was, "{role} kept the colour of the look before");
+        }
+        assert!(levels_apart(nord.background, cfg.colors.background) <= 8);
+
+        let (light, cfg) = shown("solarized-light");
+        assert_eq!(cfg.variant, Variant::Light);
+        assert!(levels_apart(light.background, cfg.colors.background) <= 8);
+        assert_ne!(
+            light.accent, 0x00ff_8800,
+            "a dark override on a light theme"
+        );
+        assert_eq!(light.header_idle, 0x0000_ff88);
+
+        let restored = compose(&base.files, Partial::default(), &none);
+        assert_eq!(config::chrome_colors(&restored.colors), before);
+    }
 }
