@@ -342,16 +342,12 @@ pub fn script_file() -> String {
     format!("prompt-{}.ps1", std::process::id())
 }
 
-fn scratch_dir() -> PathBuf {
+pub fn scratch_dir() -> PathBuf {
     std::env::temp_dir().join("foothy")
 }
 
 pub fn chip_path() -> PathBuf {
     scratch_dir().join(chip_file())
-}
-
-pub fn script_path() -> PathBuf {
-    scratch_dir().join(script_file())
 }
 
 pub fn save_chip_in(dir: &std::path::Path, text: &str) -> std::io::Result<()> {
@@ -364,10 +360,6 @@ pub fn save_chip(text: &str) -> std::io::Result<()> {
 
 pub fn save_script_in(dir: &std::path::Path, text: &str) -> std::io::Result<()> {
     write_replacing(dir, &script_file(), text)
-}
-
-pub fn save_script(text: &str) -> std::io::Result<()> {
-    save_script_in(&scratch_dir(), text)
 }
 
 fn remove_file_in(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
@@ -1012,8 +1004,8 @@ mod tests {
     /// directory and gone when the window is.
     #[test]
     fn the_prompt_script_lives_and_dies_beside_the_chip_file() {
-        assert_eq!(script_path().parent(), chip_path().parent());
-        assert!(script_path().starts_with(std::env::temp_dir()));
+        assert_eq!(chip_path(), scratch_dir().join(chip_file()));
+        assert!(scratch_dir().starts_with(std::env::temp_dir()));
         assert!(script_file().contains(&std::process::id().to_string()));
 
         let dir = std::env::temp_dir().join("foothy-test-script");
