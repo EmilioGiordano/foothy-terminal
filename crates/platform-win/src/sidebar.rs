@@ -155,7 +155,9 @@ impl Canvas<'_> {
         fill((x, y + 1, side, side - 2));
     }
 
-    fn icon(&mut self, r: Rect, item: &Item) {
+    /// `bg` is the row's own background: the mask is antialiased against it,
+    /// and a hovered row blended against the plain one shows a dark halo.
+    fn icon(&mut self, r: Rect, item: &Item, bg: u32) {
         let area = (px(r.x), px(r.y), px(r.w), px(r.h));
         draw_icon(
             self.renderer,
@@ -164,7 +166,7 @@ impl Canvas<'_> {
             area,
             item.icon,
             icon_color(item.icon, item.active),
-            row_background(item, false),
+            bg,
         );
     }
 
@@ -206,7 +208,7 @@ impl Canvas<'_> {
         if item.active {
             self.fill(Rect::new(row.x, row.y, RAIL_BAR, row.h), ACCENT);
         }
-        self.icon(geo.icon(row), item);
+        self.icon(geo.icon(row), item, bg);
 
         let title = geo.title(row);
         let (text_x, y) = (title.x, title.y);
@@ -264,7 +266,7 @@ impl Canvas<'_> {
         if item.active {
             self.fill(Rect::new(row.x, row.y, RAIL_BAR, row.h), ACCENT);
         }
-        self.icon(geo.icon(row), item);
+        self.icon(geo.icon(row), item, bg);
         if item.activity && !item.active {
             self.dot(geo.dot(row));
         }
@@ -775,6 +777,21 @@ mod tests {
         let on_active = shoot(32.0, wide(), &items, Hit::Row(1));
         assert_eq!(on_active.bare(on_active.geo.rows[1]), ROW_ACTIVE);
         assert_eq!(on_active.bare(on_active.geo.rows[0]), BACKGROUND);
+
+        // The icon is antialiased against the row it sits on: blended against
+        // the plain background it would ring the hovered row in dark pixels.
+        let channels = |p: u32| [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff];
+        let floor = channels(ROW_HOVER);
+        let cell = on_idle.icon_cell(on_idle.geo.rows[0]);
+        for p in on_idle.pixels(cell) {
+            assert!(
+                channels(p)
+                    .iter()
+                    .zip(floor)
+                    .all(|(got, least)| *got >= least),
+                "{p:#08x} under the icon is darker than the row"
+            );
+        }
     }
 
     #[test]
