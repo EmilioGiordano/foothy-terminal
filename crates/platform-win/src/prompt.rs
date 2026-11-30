@@ -101,6 +101,7 @@ fn pill_close(g: &Glyphs) -> String {
 const TEMPLATE: &str = r#"
 $global:__footChipFile = '@VALUES@'
 $global:__footChipKeys = @('path-on', 'path-off', 'branch-on', 'branch-off', 'chevron')
+$global:__footHistoryId = -1
 
 function global:__footChipRead {
   $f = $global:__footChipFile
@@ -174,8 +175,32 @@ function global:__footBranch {
   return $null
 }
 
-function global:prompt {
+function global:__footDone($ok, $code, $id) {
   $e = [char]27
+  $was = $global:__footHistoryId
+  $global:__footHistoryId = $id
+  if ($was -eq -1) { return '' }
+  if ($was -eq $id) { return "${e}]133;D${e}\" }
+  $x = 0
+  if (-not $ok) {
+    $x = 1
+    # $LASTEXITCODE is the last native command's, and stale when the failure
+    # is a PowerShell error of the command that just ran.
+    $own = $false
+    try { $own = $global:Error[0].InvocationInfo.HistoryId -eq ($id - 1) } catch { }
+    if (-not $own -and $code -is [int] -and $code -ne 0) { $x = $code }
+  }
+  return "${e}]133;D;$x${e}\"
+}
+
+function global:prompt {
+  # Has to stay the first statement: any other one resets $?.
+  $ok = $?
+  $code = $global:LASTEXITCODE
+  $e = [char]27
+  try {
+    [Console]::Write((__footDone $ok $code $MyInvocation.HistoryId) + "${e}]133;A${e}\")
+  } catch { }
   $p = $PWD.Path
   # The prefix has to end on a separator, or a sibling of home whose name merely
   # starts with it -- giordano next to giord -- comes out as "~ano".
@@ -236,8 +261,26 @@ function global:prompt {
   # resize puts its cursor arithmetic out by a row, and it then reads part of
   # the chip back as typed input. Two cells cannot wrap.
   Write-Host $out
-  $c['chevron'] + "${e}[0m" + ' '
+  $c['chevron'] + "${e}[0m" + ' ' + "${e}]133;B${e}\"
 }
+
+# The host reads every line through a function with this name when one exists,
+# so it is only ever wrapped: defined with nothing behind it, no line is read.
+try {
+  $f = $function:PSConsoleHostReadLine
+  # Wrapping the wrapper would make it call itself.
+  if ($f -and "$f" -notmatch '__footReadLine') {
+    $global:__footReadLine = $f
+    function global:PSConsoleHostReadLine {
+      $l = & $global:__footReadLine
+      if ("$l".Trim()) {
+        $e = [char]27
+        try { [Console]::Write("${e}]133;C${e}\") } catch { }
+      }
+      $l
+    }
+  }
+} catch { }
 "#;
 
 pub const KEYS: [&str; 5] = ["path-on", "path-off", "branch-on", "branch-off", "chevron"];
@@ -461,6 +504,159 @@ mod tests {
             first.starts_with(glyphs.pill_left),
             "the report must not move the chip off the first row: {screen:?}"
         );
+    }
+
+    struct Session {
+        pty: vt_core::pty::Pty,
+        term: vt_core::Terminal,
+        raw: Vec<u8>,
+    }
+
+    impl Session {
+        fn start() -> Self {
+            Self::running(&script(&Glyphs::pick(cascadia), None))
+        }
+
+        fn running(script: &str) -> Self {
+            let size = vt_core::TermSize::new(100, 20);
+            let mut cmd = portable_pty::CommandBuilder::new("powershell.exe");
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NoExit",
+                "-EncodedCommand",
+                &encoded_command(script),
+            ]);
+            Self {
+                pty: vt_core::pty::Pty::spawn(cmd, size).expect("spawn"),
+                term: vt_core::Terminal::new(size),
+                raw: Vec::new(),
+            }
+        }
+
+        fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            use std::time::{Duration, Instant};
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(self) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {what}; the screen shows {:?}",
+                    self.term.screen_text()
+                );
+                let bytes = self.pty.drain(10).bytes;
+                if bytes.is_empty() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                self.term.feed(&bytes);
+                self.raw.extend_from_slice(&bytes);
+                let replies = self.term.take_pty_replies();
+                if !replies.is_empty() {
+                    let _ = self.pty.write(&replies);
+                }
+            }
+        }
+
+        fn at(&self, mark: &str) -> Vec<usize> {
+            let needle = format!("\x1b]133;{mark}").into_bytes();
+            (0..self.raw.len())
+                .filter(|at| self.raw[*at..].starts_with(&needle))
+                .collect()
+        }
+
+        fn enter(&mut self, line: &str) {
+            self.pty.write(format!("{line}\r").as_bytes()).unwrap();
+        }
+
+        fn shell(&self) -> (vt_core::CommandState, Option<i32>) {
+            (self.term.command_state(), self.term.last_exit())
+        }
+    }
+
+    #[test]
+    fn powershell_marks_each_command_and_says_how_it_ended() {
+        use vt_core::CommandState::{Idle, Running};
+
+        let mut s = Session::start();
+        s.wait("the first prompt", |s| s.at("B").len() == 1);
+        assert_eq!(s.shell(), (Idle, None));
+        assert_eq!(s.at("D").len(), 0, "nothing ran before the first prompt");
+        let chevron = Glyphs::pick(cascadia).chevron.to_string();
+        let chevron_at = (0..s.raw.len())
+            .find(|at| s.raw[*at..].starts_with(chevron.as_bytes()))
+            .expect("no chevron");
+        assert_eq!(s.at("A").len(), 1);
+        assert!(
+            s.at("A")[0] < chevron_at && chevron_at < s.at("B")[0],
+            "the prompt is not between its marks"
+        );
+
+        s.enter("Start-Sleep -Milliseconds 700; cmd /c exit 3");
+        s.wait("the command to start", |s| s.shell().0 == Running);
+        assert_eq!(s.at("C").len(), 1);
+        assert_eq!(s.at("D").len(), 0, "it has not finished yet");
+        s.wait("the second prompt", |s| s.at("B").len() == 2);
+        assert_eq!(s.shell(), (Idle, Some(3)));
+
+        s.enter("Start-Sleep -Milliseconds 700; Get-Item no-such-item-8841");
+        s.wait("the command to start", |s| s.shell().0 == Running);
+        s.wait("the third prompt", |s| s.at("B").len() == 3);
+        assert_eq!(
+            s.shell(),
+            (Idle, Some(1)),
+            "the exit code of an earlier native command is not this failure's"
+        );
+
+        s.enter("cmd /c exit 0");
+        s.wait("the fourth prompt", |s| s.at("B").len() == 4);
+        assert_eq!(s.shell(), (Idle, Some(0)));
+        assert_eq!(s.at("C").len(), 3);
+
+        s.enter("");
+        s.wait("the fifth prompt", |s| s.at("B").len() == 5);
+        assert_eq!(s.shell(), (Idle, None), "an empty line has no status");
+        assert_eq!(s.at("C").len(), 3, "an empty line runs nothing");
+        assert_eq!(s.at("D").len(), 4);
+        assert_eq!(s.at("A").len(), 5);
+
+        s.enter("exit");
+        s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
+    }
+
+    #[test]
+    fn powershell_without_psreadline_still_reads_lines_and_says_how_they_ended() {
+        use vt_core::CommandState::Idle;
+
+        let ours = script(&Glyphs::pick(cascadia), None);
+        let mut s = Session::running(&format!("Remove-Module PSReadLine\n{ours}"));
+        s.wait("the first prompt", |s| s.at("B").len() == 1);
+
+        s.enter("echo plain-6203; cmd /c exit 3");
+        s.wait("the second prompt", |s| s.at("B").len() == 2);
+        assert!(s.term.screen_text().contains("\nplain-6203"));
+        assert_eq!(s.shell(), (Idle, Some(3)));
+        assert_eq!(s.at("C").len(), 0, "nothing reports the start here");
+
+        s.enter("exit");
+        s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
+    }
+
+    #[test]
+    fn powershell_running_the_script_twice_marks_each_command_once() {
+        use vt_core::CommandState::Idle;
+
+        let ours = script(&Glyphs::pick(cascadia), None);
+        let mut s = Session::running(&format!("{ours}\n{ours}"));
+        s.wait("the first prompt", |s| s.at("B").len() == 1);
+
+        s.enter("echo twice-7754");
+        s.wait("the second prompt", |s| s.at("B").len() == 2);
+        assert!(s.term.screen_text().contains("\ntwice-7754"));
+        assert_eq!(s.shell(), (Idle, Some(0)));
+        assert_eq!(s.at("C").len(), 1);
+
+        s.enter("exit");
+        s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
     }
 
     /// Every truecolor value the script names, as `38;2;r;g;b` or `48;2;r;g;b`.
