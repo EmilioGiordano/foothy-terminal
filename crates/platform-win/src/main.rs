@@ -10,6 +10,7 @@ mod palette;
 mod panes;
 mod process;
 mod prompt;
+mod session;
 mod sidebar;
 mod tabs;
 
@@ -158,6 +159,10 @@ enum TabKey {
 }
 
 impl TabKey {
+    fn reorders(self) -> bool {
+        matches!(self, TabKey::MoveUp | TabKey::MoveDown)
+    }
+
     /// A held key repeats: without this, Ctrl+Shift+T opens a shell per repeat.
     fn once_per_press(self) -> bool {
         matches!(self, TabKey::New | TabKey::ToggleSidebar)
@@ -441,6 +446,7 @@ struct App {
     rects: HashMap<PaneId, Rect>,
     dividers: Vec<Divider>,
     dragging: Option<DividerId>,
+    divider_moved: bool,
     moving: Option<PaneId>,
     preview: Option<DropPreview>,
     last_frame: Instant,
@@ -471,6 +477,7 @@ struct App {
     /// change. A failed write has nowhere else to go: stderr is gone in
     /// release (windows_subsystem).
     status: Option<String>,
+    launch: session::Launch,
 }
 
 struct Opened {
@@ -506,7 +513,7 @@ fn build_renderer(font: Option<&str>, px: f32, palette: &[u32; 256]) -> anyhow::
 }
 
 impl App {
-    fn new(proxy: EventLoopProxy<()>) -> anyhow::Result<Self> {
+    fn new(proxy: EventLoopProxy<()>, launch: session::Launch) -> anyhow::Result<Self> {
         let loaded = config_file::load_from_disk();
         for problem in &loaded.problems {
             eprintln!("foothy: {problem}");
@@ -571,6 +578,7 @@ impl App {
             rects: HashMap::new(),
             dividers: Vec::new(),
             dragging: None,
+            divider_moved: false,
             moving: None,
             preview: None,
             last_frame: Instant::now(),
@@ -593,6 +601,7 @@ impl App {
             themes: None,
             open: None,
             status: None,
+            launch,
         })
     }
 
@@ -671,6 +680,7 @@ impl App {
         }
         if !self.panes.is_empty() {
             self.relayout();
+            self.save_session();
         }
         // about_to_wait reaches here and schedules no frame of its own: without
         // this the closed pane stays painted until the next input.
@@ -684,7 +694,7 @@ impl App {
     /// Pane ids are per tab: anything keyed by one would point at a stranger
     /// once another tab is on screen.
     fn forget_pane_state(&mut self) {
-        self.dragging = None;
+        self.end_divider_drag();
         self.moving = None;
         self.preview = None;
         self.selecting = false;
@@ -715,10 +725,92 @@ impl App {
         fresh.open(0, self.lone_pane_size(), Some(self.waker()));
         self.tabs.add(&mut self.panes, fresh);
         self.tab_changed();
+        self.save_session();
     }
 
     fn side_hit(&self) -> Hit {
         self.side.hit(self.mouse.0 as f32, self.mouse.1 as f32)
+    }
+
+    // Written when the drag ends: a write per mouse move would hit the disk at
+    // the pointer's rate.
+    fn end_divider_drag(&mut self) {
+        let moved = std::mem::take(&mut self.divider_moved);
+        if self.dragging.take().is_some() && moved {
+            self.save_session();
+        }
+    }
+
+    // A window that never opened would save its one empty tab over the session
+    // the next launch should restore.
+    fn save_session(&self) {
+        if self.window.is_none() {
+            return;
+        }
+        let session = self.tabs.snapshot(&self.panes);
+        if let Err(e) = session::save(&session) {
+            eprintln!("foothy: could not write {}: {e}", session::FILE);
+        }
+    }
+
+    fn restore_session(&mut self) -> bool {
+        let wanted = self.cfg.restore_session;
+        let session = match session::load(self.launch, wanted, session::read) {
+            Ok(Some(session)) => session,
+            Ok(None) => return false,
+            Err(why) => {
+                eprintln!(
+                    "foothy: {} {why}: starting without the saved session",
+                    session::FILE
+                );
+                return false;
+            }
+        };
+
+        let current = std::env::current_dir().ok();
+        let (dir, note) = tabs::new_tab_dir(
+            self.cfg.working_directory.as_deref(),
+            self.home.as_deref(),
+            current.as_deref(),
+            |p| p.is_dir(),
+        );
+        if let Some(note) = note {
+            eprintln!("foothy: {note}");
+        }
+        let plans: Option<Vec<panes::Plan>> = session
+            .tabs
+            .iter()
+            .map(|tab| panes::plan(tab, dir.as_deref(), |p| p.is_dir()))
+            .collect();
+        let Some(plans) = plans else {
+            eprintln!(
+                "foothy: {} has a tab that cannot be rebuilt: starting without the saved session",
+                session::FILE
+            );
+            return false;
+        };
+
+        let area = self.content();
+        let waker = self.waker();
+        let renderer = &self.renderer;
+        let built = session
+            .tabs
+            .iter()
+            .zip(plans)
+            .map(|(tab, plan)| {
+                let grid = |w, h| renderer.grid_size(w, h);
+                let panes = self
+                    .panes
+                    .restore(plan, dir.clone(), area, grid, Some(waker.clone()));
+                (tab.name.clone(), panes)
+            })
+            .collect();
+        let Some((tabs, panes)) = Tabs::restored(self.home.clone(), built, session.active) else {
+            return false;
+        };
+        self.tabs = tabs;
+        self.panes = panes;
+        true
     }
 
     /// The width is written once, here: a write per mouse move would hit the
@@ -751,6 +843,9 @@ impl App {
         if ended {
             self.restart_blink();
             self.redraw_soon();
+            if keep {
+                self.save_session();
+            }
         }
     }
 
@@ -856,6 +951,9 @@ impl App {
         };
         if changed {
             self.tab_changed();
+            if action.reorders() {
+                self.save_session();
+            }
         }
     }
 
@@ -872,6 +970,7 @@ impl App {
             return;
         }
         self.tab_changed();
+        self.save_session();
     }
 
     fn relayout(&mut self) {
@@ -959,6 +1058,7 @@ impl App {
         if self.panes.split_open(zone, size, Some(waker)).is_some() {
             self.relayout();
             self.redraw_soon();
+            self.save_session();
         }
     }
 
@@ -1673,8 +1773,10 @@ impl ApplicationHandler for App {
         self.surface = Some(surface);
 
         self.size = self.lone_pane_size();
-        let waker = self.waker();
-        self.panes.open(0, self.size, Some(waker));
+        if !self.restore_session() {
+            let waker = self.waker();
+            self.panes.open(0, self.size, Some(waker));
+        }
         self.relayout();
     }
 
@@ -1708,7 +1810,7 @@ impl ApplicationHandler for App {
                 // left armed here resumes on the next mouse move.
                 if !focused {
                     self.end_rename(true);
-                    self.dragging = None;
+                    self.end_divider_drag();
                     self.moving = None;
                     self.preview = None;
                     self.selecting = false;
@@ -1898,6 +2000,7 @@ impl ApplicationHandler for App {
                         None => 0.0,
                     };
                     if delta != 0.0 && self.panes.drag(id, delta as f32, area) {
+                        self.divider_moved = true;
                         self.relayout();
                         self.redraw_soon();
                     }
@@ -2020,7 +2123,7 @@ impl ApplicationHandler for App {
                 }
                 ElementState::Released => {
                     self.selecting = false;
-                    self.dragging = None;
+                    self.end_divider_drag();
                     self.end_sidebar_drag();
 
                     if let Some(pane) = self.moving.take() {
@@ -2030,6 +2133,7 @@ impl ApplicationHandler for App {
                             && self.panes.move_pane(pane, target, zone)
                         {
                             self.relayout();
+                            self.save_session();
                         }
                         self.set_cursor(CursorIcon::Default);
                         self.redraw_soon();
@@ -2158,8 +2262,10 @@ impl ApplicationHandler for App {
 fn main() -> anyhow::Result<()> {
     let event_loop = EventLoop::<()>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App::new(event_loop.create_proxy())?;
+    let launch = session::Launch { restore: true };
+    let mut app = App::new(event_loop.create_proxy(), launch)?;
     let out = event_loop.run_app(&mut app);
+    app.save_session();
     config_file::remove_chip();
     out?;
     Ok(())
@@ -2435,6 +2541,21 @@ mod tests {
             TabKey::MoveDown,
         ] {
             assert!(!held.once_per_press(), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn only_moving_a_tab_changes_the_order_a_session_saves() {
+        assert!(TabKey::MoveUp.reorders());
+        assert!(TabKey::MoveDown.reorders());
+        for other in [
+            TabKey::New,
+            TabKey::Next,
+            TabKey::Previous,
+            TabKey::GoTo(3),
+            TabKey::ToggleSidebar,
+        ] {
+            assert!(!other.reorders(), "{other:?}");
         }
     }
 

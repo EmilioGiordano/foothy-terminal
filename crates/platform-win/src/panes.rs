@@ -9,6 +9,8 @@ use portable_pty::CommandBuilder;
 use vt_core::pty::Pty;
 use vt_core::{CursorShape, TermEvent, TermSize, Terminal};
 
+use crate::session;
+
 /// ConPTY leaves bytes in flight past the child's exit, so reading has to go on
 /// for a while or the last output is lost.
 pub const TAIL_GRACE: Duration = Duration::from_millis(60);
@@ -80,6 +82,30 @@ fn split_dir(
         .filter(|dir| on_a_drive(dir) && is_dir(dir))
         .or(fallback)
         .map(Path::to_path_buf)
+}
+
+pub struct Plan {
+    tree: Tree,
+    dirs: Vec<(PaneId, Option<PathBuf>)>,
+    focus: PaneId,
+}
+
+pub fn plan(
+    tab: &session::Tab,
+    fallback: Option<&Path>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<Plan> {
+    let (tree, panes) = Tree::from_shape(&tab.shape)?;
+    if panes.len() != tab.dirs.len() {
+        return None;
+    }
+    let focus = *panes.get(tab.focus).or(panes.first())?;
+    let dirs = panes
+        .iter()
+        .zip(&tab.dirs)
+        .map(|(id, saved)| (*id, split_dir(saved.as_deref(), fallback, &is_dir)))
+        .collect();
+    Some(Plan { tree, dirs, focus })
 }
 
 /// Every pane, the tree that arranges them, and which one has the keyboard.
@@ -228,6 +254,53 @@ impl Panes {
             },
         );
         self.next_number += 1;
+    }
+
+    pub fn snapshot(&self, name: Option<String>) -> session::Tab {
+        let order = self.tree.panes();
+        session::Tab {
+            name,
+            shape: self.tree.to_shape(),
+            dirs: order
+                .iter()
+                .map(|id| self.panes.get(id).and_then(|pane| pane.cwd.clone()))
+                .collect(),
+            focus: order.iter().position(|id| *id == self.focus).unwrap_or(0),
+        }
+    }
+
+    pub fn restore(
+        &self,
+        plan: Plan,
+        cwd: Option<PathBuf>,
+        area: Rect,
+        grid: impl Fn(usize, usize) -> TermSize,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        self.restore_with(plan, cwd, area, grid, waker, Self::shell)
+    }
+
+    pub(crate) fn restore_with(
+        &self,
+        plan: Plan,
+        cwd: Option<PathBuf>,
+        area: Rect,
+        grid: impl Fn(usize, usize) -> TermSize,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+        cmd: impl Fn(&Self) -> CommandBuilder,
+    ) -> Self {
+        let mut out = self.sibling(cwd);
+        let show_header = plan.dirs.len() > 1;
+        let rects = plan.tree.layout(area);
+        out.tree = plan.tree;
+        out.focus = plan.focus;
+        for (id, dir) in plan.dirs {
+            let rect = rects.get(&id).copied().unwrap_or(area);
+            let (_, inside) = out.chrome(rect, show_header);
+            let cmd = cmd(&out);
+            out.spawn(id, grid(inside.w, inside.h), waker.clone(), cmd, dir);
+        }
+        out
     }
 
     pub fn split_open(
@@ -568,7 +641,7 @@ pub(crate) mod fake {
 mod tests {
     use super::fake::{bare, report, wired};
     use super::*;
-    use layout::Orientation;
+    use layout::{Orientation, Shape};
 
     /// Geometry only: no shells are spawned, so this stays headless.
     fn split_panes(orientation: Orientation) -> Panes {
@@ -1153,5 +1226,219 @@ mod tests {
         );
         assert_eq!(short_title("vim"), Some("vim".into()));
         assert_eq!(short_title("   "), None);
+    }
+
+    fn at(number: usize, dir: &str) -> Pane {
+        let mut pane = bare(number);
+        pane.cwd = Some(PathBuf::from(dir));
+        pane
+    }
+
+    fn row(panes: usize, flex: &[f32]) -> Shape {
+        Shape::Branch {
+            orientation: Orientation::Horizontal,
+            children: vec![Shape::Leaf; panes],
+            flex: flex.to_vec(),
+        }
+    }
+
+    fn saved(shape: Shape, dirs: &[Option<&str>], focus: usize) -> session::Tab {
+        session::Tab {
+            name: None,
+            shape,
+            dirs: dirs.iter().map(|d| d.map(PathBuf::from)).collect(),
+            focus,
+        }
+    }
+
+    fn cells(w: usize, h: usize) -> TermSize {
+        TermSize::new(w / 10, h / 19)
+    }
+
+    #[test]
+    fn a_snapshot_lists_the_panes_in_leaf_order_with_their_directories_and_the_focus() {
+        let mut p = Panes::new(19, 10);
+        let right = p.tree.split(0, Orientation::Horizontal).unwrap();
+        let below = p.tree.split(right, Orientation::Vertical).unwrap();
+        assert!(p.tree.move_pane(0, below, DropZone::Bottom));
+        assert_eq!(p.tree.panes(), vec![right, below, 0]);
+
+        let (mut first, wire) = wired(1);
+        first.cwd = Some(PathBuf::from(r"C:\zero"));
+        p.panes.insert(0, first);
+        p.panes.insert(right, at(2, r"C:\one"));
+        p.panes.insert(below, bare(3));
+        p.focus = 0;
+
+        let tab = p.snapshot(Some("build".to_string()));
+        assert_eq!(tab.name.as_deref(), Some("build"));
+        assert_eq!(tab.shape, p.tree.to_shape());
+        assert_eq!(
+            tab.dirs,
+            [
+                Some(PathBuf::from(r"C:\one")),
+                None,
+                Some(PathBuf::from(r"C:\zero"))
+            ]
+        );
+        assert_eq!(tab.focus, 2, "the focus is a place in the tree, not an id");
+
+        wire.say(&report(Path::new(r"C:\moved\on")));
+        p.pump(Instant::now());
+        p.focus = right;
+        let later = p.snapshot(None);
+        assert_eq!(later.name, None);
+        assert_eq!(later.focus, 0);
+        assert_eq!(
+            later.dirs[2],
+            Some(PathBuf::from(r"C:\moved\on")),
+            "the directory saved is the one the shell is in now"
+        );
+
+        p.panes.remove(&right);
+        p.focus = 77;
+        let reaped = p.snapshot(None);
+        assert!(reaped.dirs[..2].iter().all(Option::is_none));
+        assert_eq!(reaped.focus, 0);
+    }
+
+    #[test]
+    fn a_restored_pane_starts_where_it_was_only_if_that_is_still_a_directory_on_a_drive() {
+        let home = Path::new(r"C:\Users\ana");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let is_dir = |d: &Path| {
+            asked.borrow_mut().push(d.to_path_buf());
+            d != Path::new(r"D:\gone")
+        };
+        let tab = saved(
+            row(7, &[]),
+            &[
+                Some(r"D:\work"),
+                Some(r"D:\gone"),
+                Some(r"\\evil\share"),
+                Some(r"\\evil\share\deep"),
+                Some(r"relative\dir"),
+                Some(""),
+                None,
+            ],
+            4,
+        );
+
+        let made = plan(&tab, Some(home), is_dir).expect("a plan");
+        let ids = made.tree.panes();
+        assert_eq!(ids.len(), 7);
+        let (panes, dirs): (Vec<PaneId>, Vec<Option<PathBuf>>) = made.dirs.iter().cloned().unzip();
+        assert_eq!(panes, ids, "each directory goes with the pane of its leaf");
+        let mut want = vec![Some(home.to_path_buf()); 7];
+        want[0] = Some(PathBuf::from(r"D:\work"));
+        assert_eq!(dirs, want);
+        assert_eq!(
+            *asked.borrow(),
+            [PathBuf::from(r"D:\work"), PathBuf::from(r"D:\gone")],
+            "looking at a share is already a login to its server"
+        );
+        assert_eq!(made.focus, ids[4]);
+
+        let nowhere = plan(&tab, None, |_| false).expect("a plan");
+        assert!(nowhere.dirs.iter().all(|(_, dir)| dir.is_none()));
+
+        let mut lost = tab.clone();
+        lost.focus = 7;
+        let made = plan(&lost, Some(home), |_| true).expect("a plan");
+        assert_eq!(made.focus, made.tree.panes()[0]);
+    }
+
+    #[test]
+    fn a_tab_whose_directories_do_not_match_its_panes_is_not_rebuilt() {
+        let mut tab = saved(row(2, &[0.5, 0.5]), &[None, None], 0);
+        assert!(plan(&tab, None, |_| true).is_some());
+        tab.dirs.pop();
+        assert!(plan(&tab, None, |_| true).is_none(), "one directory short");
+        tab.dirs.extend([None, None]);
+        assert!(plan(&tab, None, |_| true).is_none(), "one directory over");
+
+        let empty = saved(row(0, &[]), &[], 0);
+        assert!(plan(&empty, None, |_| true).is_none());
+    }
+
+    #[test]
+    fn a_restored_tab_gets_its_tree_its_focus_and_a_shell_in_each_panes_directory() {
+        let root = std::env::temp_dir().join(format!("foothy-restore-{}", std::process::id()));
+        let (kept, tab_dir) = (root.join("kept"), root.join("tab"));
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&tab_dir).unwrap();
+        let shows = |p: &Panes, id: PaneId, dir: &Path| {
+            screen(p, id)
+                .to_lowercase()
+                .contains(&dir.display().to_string().to_lowercase())
+        };
+
+        let gone = root.join("gone");
+        let tab = session::Tab {
+            name: None,
+            shape: row(2, &[0.25, 0.75]),
+            dirs: vec![Some(kept.clone()), Some(gone)],
+            focus: 1,
+        };
+        let mut template = Panes::new(19, 10);
+        template.set_prompt(Some("ZW5jb2RlZA==".to_string()));
+        template.set_host(Some("this-pc".to_string()));
+        template.panes.insert(0, bare(1));
+
+        let area = Rect::new(0.0, 0.0, 4000.0, 570.0);
+        let made = plan(&tab, Some(&tab_dir), |d| d.is_dir()).expect("a plan");
+        let mut p = template.restore_with(made, Some(tab_dir.clone()), area, cells, None, |_| {
+            cmd(&["/D", "/C", "cd"])
+        });
+
+        let ids = p.tree.panes();
+        assert_eq!((ids.len(), p.len()), (2, 2));
+        assert_eq!(p.tree.to_shape(), tab.shape);
+        assert_eq!(p.focus, ids[1]);
+        assert_eq!(p.cwd, Some(tab_dir.clone()));
+        assert_eq!(p.panes[&ids[0]].cwd, Some(kept.clone()));
+        assert_eq!(
+            p.panes[&ids[1]].cwd,
+            Some(tab_dir.clone()),
+            "a directory that is gone must not leave the pane without a shell"
+        );
+        assert!(p.panes.values().all(|pane| pane.pty.is_some()));
+        assert_eq!((p.panes[&ids[0]].number, p.panes[&ids[1]].number), (1, 2));
+
+        let lines = (570 - 19) / 19;
+        assert_eq!(
+            p.panes[&ids[0]].term.size(),
+            TermSize::new((1000 - 2 * PANE_PAD_X) / 10, lines)
+        );
+        assert_eq!(
+            p.panes[&ids[1]].term.size(),
+            TermSize::new((3000 - 2 * PANE_PAD_X) / 10, lines),
+            "each grid is sized to its own rectangle, below a header"
+        );
+
+        assert_eq!(template.len(), 1, "the tab it was built from is left alone");
+        assert_eq!(p.shell().get_argv(), template.shell().get_argv());
+        assert_eq!(p.host.as_deref(), Some("this-pc"));
+
+        pump_until(&mut p, "both shells to print their directory", |p| {
+            shows(p, ids[0], &kept) && shows(p, ids[1], &tab_dir)
+        });
+        drop(p);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_restored_tab_of_one_pane_is_sized_without_a_header() {
+        let tab = saved(Shape::Leaf, &[None], 0);
+        let made = plan(&tab, None, |_| false).expect("a plan");
+        let p =
+            Panes::new(19, 10).restore_with(made, None, AREA, cells, None, |_| cmd(&["/D", "/K"]));
+        let id = p.tree.panes()[0];
+        assert_eq!(p.focus, id);
+        assert_eq!(p.panes[&id].cwd, None);
+        assert_eq!(
+            p.panes[&id].term.size(),
+            TermSize::new((1000 - 2 * PANE_PAD_X) / 10, 570 / 19)
+        );
     }
 }
