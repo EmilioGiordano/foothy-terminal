@@ -131,7 +131,7 @@ impl Pins {
     }
 }
 
-fn dir() -> Option<PathBuf> {
+pub(crate) fn dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("foothy"))
 }
 
@@ -300,7 +300,11 @@ pub fn compose(files: &Partial, theme: Partial, env: &impl Fn(&str) -> Option<St
 /// Temp plus rename so a crash mid-write cannot leave a half-parsed file
 /// behind. The temp carries the process id: two windows writing at once would
 /// otherwise share one file and lose a pick.
-fn write_replacing(dir: &std::path::Path, name: &str, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_replacing(
+    dir: &std::path::Path,
+    name: &str,
+    text: &str,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
     let out = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, dir.join(name)));
