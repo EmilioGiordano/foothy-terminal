@@ -19,4 +19,5 @@ portable-pty.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
 windows-sys.workspace = true
