@@ -109,9 +109,16 @@ fn plans<P>(session: Session, plan: impl Fn(&Tab) -> Option<P>) -> (Option<Resto
 
 /// `why` completes the sentence "session.json ...".
 fn reject<P>(dir: &Path, why: &str) -> Opened<P> {
-    let note = match std::fs::rename(dir.join(FILE), dir.join(REJECTED)) {
-        Ok(()) => format!("{FILE} {why}. Kept as {REJECTED}."),
-        Err(e) => format!("{FILE} {why}. It stays, and the next save replaces it ({e})."),
+    let kept = dir.join(REJECTED);
+    // rename replaces the destination on Windows, and the first refused file is
+    // the one closest to the workspace the user had.
+    let note = if kept.exists() {
+        format!("{FILE} {why}. An earlier {REJECTED} is kept instead of this one.")
+    } else {
+        match std::fs::rename(dir.join(FILE), &kept) {
+            Ok(()) => format!("{FILE} {why}. Kept as {REJECTED}."),
+            Err(e) => format!("{FILE} {why}. It stays, and the next save replaces it ({e})."),
+        }
     };
     Opened {
         restored: None,
@@ -191,7 +198,6 @@ mod tests {
 
     #[test]
     fn every_reason_a_file_is_refused_moves_it_to_the_same_place() {
-        let dir = scratch("reasons");
         let deep = {
             let mut tree = "{}".to_string();
             for level in 0..40 {
@@ -220,8 +226,10 @@ mod tests {
                 "is not UTF-8 text",
             ),
         ];
+        // A directory of its own per case: emptying one between cases is what
+        // hid a second refusal overwriting the first.
         for (what, bytes, why) in cases {
-            let _ = std::fs::remove_file(dir.join(REJECTED));
+            let dir = scratch(&format!("reasons-{}", what.replace(' ', "-")));
             put(&dir, &bytes);
             let opened = open_in(&dir, RESTORE, true, all);
             assert!(opened.restored.is_none(), "{what} was restored");
@@ -232,7 +240,31 @@ mod tests {
             );
             assert_eq!(files(&dir), [REJECTED], "{what}");
             assert_eq!(std::fs::read(dir.join(REJECTED)).unwrap(), bytes, "{what}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_second_refused_file_leaves_the_first_one_kept_where_it_is() {
+        let dir = scratch("twice-refused");
+        let first = br#"{"version":2,"tabs":[{"tree":{}}]}"#;
+        put(&dir, first);
+        assert!(open_in(&dir, RESTORE, true, all).restored.is_none());
+        assert_eq!(files(&dir), [REJECTED]);
+
+        let second = b"not a session at all";
+        put(&dir, second);
+        let opened = open_in(&dir, RESTORE, true, all);
+        assert!(opened.restored.is_none(), "nonsense was restored");
+        let note = opened.note.expect("a note");
+        assert!(note.contains("is not valid JSON"), "{note}");
+        assert!(note.contains(REJECTED), "{note}");
+        assert_eq!(
+            std::fs::read(dir.join(REJECTED)).unwrap(),
+            first,
+            "the second refusal destroyed the first file kept"
+        );
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), second);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
