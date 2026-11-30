@@ -433,6 +433,42 @@ mod tests {
     }
 
     #[test]
+    fn a_command_mark_sets_the_state_and_leaves_the_grid_alone() {
+        let mut t = term();
+        assert_eq!(t.command_state(), CommandState::Idle);
+        assert_eq!(t.last_exit(), None);
+
+        t.feed(b"ab\x1b]133;C\x1b\\cd");
+        assert_eq!(t.command_state(), CommandState::Running);
+        assert_eq!(t.line_text(0), "abcd");
+        assert_eq!(t.cursor(), (0, 4));
+        assert_eq!(
+            t.drain_events().len(),
+            0,
+            "the parser has nothing to say about OSC 133"
+        );
+        assert_eq!(t.take_pty_replies(), b"");
+
+        t.feed(b"ef\x1b]133;D;3\x07gh");
+        assert_eq!(t.command_state(), CommandState::Idle);
+        assert_eq!(t.last_exit(), Some(3));
+        assert_eq!(t.line_text(0), "abcdefgh");
+    }
+
+    #[test]
+    fn a_command_mark_split_across_reads_reaches_the_terminal() {
+        let mut t = term();
+        t.feed(b"x\x1b]13");
+        t.feed(b"3;");
+        assert_eq!(t.command_state(), CommandState::Idle);
+        t.feed(b"C\x1b");
+        assert_eq!(t.command_state(), CommandState::Idle);
+        t.feed(b"\\y");
+        assert_eq!(t.command_state(), CommandState::Running);
+        assert_eq!(t.line_text(0), "xy");
+    }
+
+    #[test]
     fn scrolling_up_reveals_scrollback() {
         let mut t = Terminal::new(TermSize::new(20, 3));
         for i in 1..=10 {
