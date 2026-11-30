@@ -9,7 +9,6 @@ pub enum Place {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Claude,
-    /// A known agent with no logo loaded yet: the monogram stands in for it.
     Agent([char; 2]),
     Command,
     Place(Place),
@@ -26,10 +25,22 @@ const AGENTS: [(&str, [char; 2]); 8] = [
     ("antigravity", ['A', 'g']),
 ];
 
-/// The first token of a command line, without its directory or its extension.
+// A quoted span, not the first token: the prompt quotes a program name that
+// holds a space, and splitting one would name a different file.
+fn program(command: &str) -> &str {
+    let command = command.trim_start();
+    let quote = command.chars().next().filter(|c| *c == '"' || *c == '\'');
+    match quote {
+        Some(q) => {
+            let rest = &command[q.len_utf8()..];
+            rest.split_once(q).map_or(rest, |(inside, _)| inside)
+        }
+        None => command.split_whitespace().next().unwrap_or(""),
+    }
+}
+
 pub fn command_name(command: &str) -> &str {
-    let token = command.split_whitespace().next().unwrap_or("");
-    let token = token.trim_matches(['"', '\'']);
+    let token = program(command);
     let base = token.rsplit(['\\', '/']).next().unwrap_or(token);
     match base.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem,
@@ -71,10 +82,28 @@ mod tests {
         assert_eq!(command_name(""), "");
         assert_eq!(command_name("   "), "");
         assert_eq!(command_name("\t\n claude"), "claude");
+    }
+
+    #[test]
+    fn a_quoted_program_is_not_cut_at_its_space() {
+        assert_eq!(command_name(r#""C:\my tools\x.exe" -q"#), "x");
         assert_eq!(
-            command_name(r#""C:\my tools\x.exe" -q"#),
-            "my",
-            "a quoted path with a space is not one token, and matches nothing"
+            command_name(r#""C:\Program Files\nodejs\claude.exe""#),
+            "claude"
+        );
+        assert_eq!(command_name(r"'C:\Program Files\x\agy.exe' chat"), "agy");
+        assert_eq!(
+            command_name(r#""C:\unterminated\codex.exe"#),
+            "codex",
+            "a quote nothing closes still names the program"
+        );
+        assert_eq!(command_name(r#""""#), "");
+        assert_eq!(
+            pick(
+                Some(r#""C:\Program Files\nodejs\claude.exe""#),
+                Place::Folder
+            ),
+            Icon::Claude
         );
     }
 
