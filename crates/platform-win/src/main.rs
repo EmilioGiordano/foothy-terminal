@@ -826,11 +826,8 @@ impl App {
         }
     }
 
-    /// Unread until a palette has shown it: the open that clears `status`
-    /// would otherwise swallow a note set at startup.
     fn note_session(&mut self, note: String) {
         self.status = Some(note);
-        self.status_unread = true;
     }
 
     fn restore_session(&mut self) -> bool {
@@ -841,6 +838,7 @@ impl App {
         if let Some(note) = opened.note {
             eprintln!("foothy: {note}");
             self.note_session(note);
+            self.status_unread = true;
         }
         let Some(restored) = opened.restored else {
             return false;
