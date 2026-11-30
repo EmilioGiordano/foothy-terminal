@@ -544,10 +544,13 @@ mod tests {
     }
 
     #[test]
-    fn the_collapsed_rail_is_52_wide_whatever_the_stored_width() {
+    fn the_collapsed_sidebar_is_132_wide_whatever_the_stored_width() {
         let g = geometry(WINDOW, rail(), 3, 0, METRICS);
-        assert_eq!(g.sidebar, Rect::new(0.0, 0.0, 52.0, 700.0));
-        assert_eq!(g.content, Rect::new(52.0, 0.0, 1148.0, 700.0));
+        assert_eq!(g.sidebar, Rect::new(0.0, 0.0, COLLAPSED_WIDTH, 700.0));
+        assert_eq!(
+            g.content,
+            Rect::new(COLLAPSED_WIDTH, 0.0, 1200.0 - COLLAPSED_WIDTH, 700.0)
+        );
         assert!(g.collapsed);
         assert_eq!(g.edge, None);
     }
@@ -705,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_has_squares_and_buttons_but_no_close_and_no_edge() {
+    fn the_collapsed_sidebar_has_rows_and_buttons_but_no_close_and_no_edge() {
         let g = geometry(WINDOW, rail(), 3, 1, METRICS);
         assert!(!g.closable);
         for (i, row) in g.rows.iter().enumerate() {
@@ -717,8 +720,12 @@ mod tests {
         assert_eq!(g.hit(x, y), Hit::NewTab);
         let (x, y) = centre(g.toggle);
         assert_eq!(g.hit(x, y), Hit::Toggle);
-        assert_eq!(g.hit(51.0, 350.0), Hit::Blank, "the rail border is inert");
-        assert_eq!(g.hit(52.0, 350.0), Hit::Content);
+        assert_eq!(
+            g.hit(131.0, 350.0),
+            Hit::Blank,
+            "the sidebar border is inert"
+        );
+        assert_eq!(g.hit(132.0, 350.0), Hit::Content);
     }
 
     #[test]
