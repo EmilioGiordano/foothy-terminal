@@ -101,3 +101,23 @@ fn the_working_directory_merges_and_resolves_like_any_other_setting() {
     );
     assert_eq!(p("pad=1\n").resolve(Variant::Dark).working_directory, None);
 }
+
+#[test]
+fn the_session_is_restored_unless_the_topmost_layer_that_says_so_says_no() {
+    let off = p("restore-session=no\n");
+    let on = p("restore-session=yes\n");
+    let silent = p("font-size=20\n");
+    let resolved = |base: &config::Partial, over: &config::Partial| {
+        merge(base.clone(), over.clone())
+            .resolve(Variant::Dark)
+            .restore_session
+    };
+
+    assert!(silent.resolve(Variant::Dark).restore_session, "the default");
+    assert!(config::Config::default().restore_session);
+    assert!(!off.resolve(Variant::Dark).restore_session);
+    assert!(!resolved(&off, &silent), "a layer that says nothing");
+    assert!(!resolved(&silent, &off));
+    assert!(!resolved(&on, &off), "the layer on top wins");
+    assert!(resolved(&off, &on));
+}

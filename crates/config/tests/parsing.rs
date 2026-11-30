@@ -297,3 +297,24 @@ fn working_directory_is_kept_verbatim_and_only_under_main() {
     let elsewhere = clean("[colors-dark]\nworking-directory=C:\\x\n");
     assert_eq!(elsewhere.settings.working_directory, None);
 }
+
+#[test]
+fn restore_session_is_a_boolean_and_only_under_main() {
+    for (text, want) in [
+        ("restore-session=no\n", Some(false)),
+        ("[main]\nrestore-session = yes\n", Some(true)),
+        ("restore-session=off\n", Some(false)),
+        ("restore-session=TRUE\n", Some(true)),
+        ("font-size=14\n", None),
+        ("[colors-dark]\nrestore-session=no\n", None),
+        ("[other]\nrestore-session=no\n", None),
+    ] {
+        assert_eq!(clean(text).settings.restore_session, want, "{text:?}");
+    }
+
+    let (p, problems) = parse("restore-session=maybe\n");
+    assert_eq!(p.settings.restore_session, None);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].line, 1);
+    assert!(problems[0].message.contains("maybe"), "{problems:?}");
+}
