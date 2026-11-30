@@ -333,6 +333,14 @@ impl Tabs {
         self.strip.move_down()
     }
 
+    pub fn index_of(&self, id: TabId) -> Option<usize> {
+        self.strip.index_of(id)
+    }
+
+    pub fn move_to(&mut self, id: TabId, index: usize) -> bool {
+        self.strip.move_to(id, index)
+    }
+
     /// Returns false for the last tab, which the caller closes by exiting.
     pub fn close(&mut self, active: &mut Panes, id: TabId) -> bool {
         let was = self.strip.active();
@@ -650,6 +658,31 @@ mod tests {
         check(&mut tabs, &active);
         assert!(tabs.activate(&mut active, ids[1]));
         assert_eq!(tag(&active), "b");
+    }
+
+    #[test]
+    fn a_tab_dropped_elsewhere_takes_its_title_and_its_panes_along() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c", "d"]);
+        assert_eq!(tabs.index_of(ids[3]), Some(3));
+        assert!(tabs.move_to(ids[3], 0), "the tab on screen");
+        assert_eq!(titles(&mut tabs, &active), ["d", "a", "b", "c"]);
+        assert_eq!(tabs.active(), ids[3]);
+        assert_eq!(tabs.active_index(), 0);
+        assert_eq!(tag(&active), "d");
+        check(&mut tabs, &active);
+
+        assert!(tabs.move_to(ids[0], 3), "a hidden tab");
+        assert_eq!(titles(&mut tabs, &active), ["d", "b", "c", "a"]);
+        assert_eq!(tabs.active(), ids[3], "the screen did not change hands");
+        assert_eq!(tabs.index_of(ids[0]), Some(3));
+        check(&mut tabs, &active);
+
+        assert!(!tabs.move_to(ids[1], 1), "already there");
+        assert!(!tabs.move_to(99, 0), "no such tab");
+        assert_eq!(tabs.index_of(99), None);
+        assert_eq!(titles(&mut tabs, &active), ["d", "b", "c", "a"]);
+        assert!(tabs.activate(&mut active, ids[0]));
+        assert_eq!(tag(&active), "a");
     }
 
     #[test]

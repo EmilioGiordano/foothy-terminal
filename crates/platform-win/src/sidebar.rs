@@ -411,6 +411,53 @@ pub fn draw(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drag {
+    pub tab: usize,
+    pub row: Rect,
+    pub line: Option<Rect>,
+}
+
+/// Painted over a finished `draw`. The line goes last: the lifted row hangs
+/// over the gap it points at.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_drag(
+    renderer: &mut Renderer,
+    buf: &mut [u32],
+    win: (usize, usize),
+    geo: &Geometry,
+    items: &[Item],
+    drag: &Drag,
+    glyphs: &Glyphs,
+    logos: &mut Logos,
+) {
+    let Some(item) = items.get(drag.tab) else {
+        return;
+    };
+    let (cw, ch) = renderer.cell_size();
+    let mut c = Canvas {
+        renderer,
+        buf,
+        w: win.0,
+        h: win.1,
+        cw: cw as f32,
+        ch: ch as f32,
+        glyphs,
+        logos,
+    };
+    if let Some(home) = geo.row(drag.tab) {
+        c.fill(home, BACKGROUND);
+    }
+    if geo.collapsed {
+        c.mini(geo, drag.row, item, true);
+    } else {
+        c.row(geo, drag.row, item, Hit::Row(drag.tab), drag.tab);
+    }
+    if let Some(line) = drag.line {
+        c.fill(line, ACCENT);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,6 +1040,236 @@ mod tests {
         let s = shoot(32.0, wide(), &[item("HH", true, false)], Hit::Row(0));
         let close = s.geo.close(s.geo.rows[0]);
         assert_eq!(s.count(close, |p| p != ROW_ACTIVE), 0);
+    }
+
+    fn shoot_drag(
+        font_px: f32,
+        sidebar: Sidebar,
+        items: &[Item],
+        drag: impl Fn(&Geometry) -> Drag,
+    ) -> Shot {
+        let mut s = shoot(font_px, sidebar, items, Hit::Content);
+        let font = std::fs::read(crate::FONT_PATH).expect("the system font");
+        let mut renderer = Renderer::new(&font, font_px, &config::default_palette()).unwrap();
+        let glyphs = Glyphs::pick(|c| renderer.has_glyph(c), 'x');
+        let drag = drag(&s.geo);
+        draw_drag(
+            &mut renderer,
+            &mut s.buf,
+            WIN,
+            &s.geo,
+            items,
+            &drag,
+            &glyphs,
+            &mut Logos::none(),
+        );
+        s
+    }
+
+    fn four_tabs() -> [Item<'static>; 4] {
+        [
+            item("AA", false, false),
+            item("BB", false, false),
+            item("CC", false, false),
+            item("DD", true, false),
+        ]
+    }
+
+    fn differing(a: &Shot, b: &Shot) -> Vec<(usize, usize)> {
+        (0..WIN.0 * WIN.1)
+            .filter(|i| a.buf[*i] != b.buf[*i])
+            .map(|i| (i % WIN.0, i / WIN.0))
+            .collect()
+    }
+
+    fn bottom(r: Rect) -> f32 {
+        r.y + r.h
+    }
+
+    fn within(r: Rect, (x, y): (usize, usize)) -> bool {
+        x >= px(r.x) && x < px(r.x + r.w) && y >= px(r.y) && y < px(r.y + r.h)
+    }
+
+    #[test]
+    fn the_insertion_line_is_two_accent_pixels_across_the_gap_and_nothing_else() {
+        let items = four_tabs();
+        let held_at_home = |line: Option<Rect>| {
+            move |geo: &Geometry| Drag {
+                tab: 0,
+                row: geo.rows[0],
+                line,
+            }
+        };
+        let probe = shoot(24.0, wide(), &items, Hit::Content);
+        let line = probe.geo.slot_line(2).unwrap();
+        let with = shoot_drag(24.0, wide(), &items, held_at_home(Some(line)));
+        let without = shoot_drag(24.0, wide(), &items, held_at_home(None));
+
+        assert_eq!(px(line.h), 2);
+        assert_eq!(
+            with.count(line, |p| p == ACCENT),
+            px(line.w) * 2,
+            "the line is not solid"
+        );
+        assert_eq!(
+            without.count(line, |p| p == ACCENT),
+            0,
+            "a line nobody asked for"
+        );
+        assert_eq!(line.y, bottom(with.geo.rows[1]), "under the second row");
+        assert_eq!(bottom(line), with.geo.rows[2].y, "above the third row");
+        assert_eq!((line.x, line.w), (with.geo.rows[0].x, with.geo.rows[0].w));
+
+        let changed = differing(&with, &without);
+        assert_eq!(changed.len(), px(line.w) * 2);
+        assert!(
+            changed.iter().all(|at| within(line, *at)),
+            "the line painted outside its two pixels"
+        );
+    }
+
+    #[test]
+    fn the_dragged_row_leaves_its_place_empty_and_is_painted_where_it_is_held() {
+        let items = four_tabs();
+        let plain = shoot(24.0, wide(), &items, Hit::Content);
+        let lifted = shoot(24.0, wide(), &items, Hit::Row(1));
+        let rows = plain.geo.rows.clone();
+        assert_ne!(
+            lifted.pixels(rows[1]),
+            plain.pixels(rows[1]),
+            "a lifted row must not look like one at rest"
+        );
+        assert_ne!(
+            lifted.pixels(rows[1]),
+            shoot(24.0, wide(), &items, Hit::Row(2)).pixels(rows[2]),
+            "the fixture needs rows that differ"
+        );
+
+        let on_a_row = shoot_drag(24.0, wide(), &items, |geo| Drag {
+            tab: 1,
+            row: geo.rows[2],
+            line: None,
+        });
+        assert_eq!(on_a_row.count(rows[1], |p| p != BACKGROUND), 0, "its place");
+        assert_eq!(on_a_row.pixels(rows[2]), lifted.pixels(rows[1]));
+        assert_eq!(on_a_row.pixels(rows[0]), plain.pixels(rows[0]));
+        assert_eq!(on_a_row.pixels(rows[3]), plain.pixels(rows[3]));
+
+        let held = Rect::new(rows[0].x, rows[2].y + 20.0, rows[0].w, rows[0].h);
+        let between = shoot_drag(24.0, wide(), &items, |_| Drag {
+            tab: 1,
+            row: held,
+            line: None,
+        });
+        assert_eq!(between.pixels(held), lifted.pixels(rows[1]));
+        assert_eq!(between.count(rows[1], |p| p != BACKGROUND), 0, "its place");
+        let changed = differing(&between, &plain);
+        assert!(
+            changed
+                .iter()
+                .all(|at| within(held, *at) || within(rows[1], *at)),
+            "the drag painted outside the held row and the place it left"
+        );
+        let right = between.geo.sidebar.w;
+        let outside = Rect::new(right, 0.0, WIN.0 as f32 - right, WIN.1 as f32);
+        assert_eq!(between.count(outside, |p| p != SENTINEL), 0);
+    }
+
+    #[test]
+    fn the_tab_on_screen_keeps_its_look_while_it_is_dragged() {
+        let items = four_tabs();
+        let plain = shoot(24.0, wide(), &items, Hit::Content);
+        let rows = plain.geo.rows.clone();
+        let s = shoot_drag(24.0, wide(), &items, |geo| Drag {
+            tab: 3,
+            row: geo.rows[0],
+            line: None,
+        });
+        assert_eq!(s.pixels(rows[0]), plain.pixels(rows[3]));
+        assert_eq!(s.bare(rows[0]), ROW_ACTIVE);
+        assert_eq!(s.count(rows[3], |p| p != BACKGROUND), 0, "its place");
+    }
+
+    #[test]
+    fn the_line_shows_through_the_row_that_hangs_over_it() {
+        let items = four_tabs();
+        let s = shoot_drag(24.0, wide(), &items, |geo| Drag {
+            tab: 0,
+            row: Rect::new(
+                geo.rows[0].x,
+                geo.rows[1].y + 20.0,
+                geo.rows[0].w,
+                geo.rows[0].h,
+            ),
+            line: geo.slot_line(2),
+        });
+        let line = s.geo.slot_line(2).unwrap();
+        let held = Rect::new(line.x, s.geo.rows[1].y + 20.0, line.w, s.geo.rows[0].h);
+        assert!(
+            line.y > held.y && bottom(line) < bottom(held),
+            "the held row must cover the gap"
+        );
+        assert_eq!(s.count(line, |p| p == ACCENT), px(line.w) * 2);
+        assert_eq!(
+            s.at(line.x, line.y - 1.0),
+            ROW_HOVER,
+            "the row above the line"
+        );
+        assert_eq!(s.at(line.x, bottom(line)), ROW_HOVER, "and below it");
+    }
+
+    #[test]
+    fn in_the_rail_the_square_is_lifted_and_the_line_is_as_wide_as_a_square() {
+        let items = four_tabs();
+        let plain = shoot(20.0, rail(), &items, Hit::Content);
+        let lifted = shoot(20.0, rail(), &items, Hit::Row(1));
+        let rows = plain.geo.rows.clone();
+        assert_ne!(lifted.pixels(rows[1]), plain.pixels(rows[1]));
+
+        let held = Rect::new(rows[0].x, rows[2].y + 9.0, rows[0].w, rows[0].h);
+        let s = shoot_drag(20.0, rail(), &items, |geo| Drag {
+            tab: 1,
+            row: held,
+            line: geo.slot_line(0),
+        });
+        let line = s.geo.slot_line(0).unwrap();
+        assert_eq!(s.pixels(held), lifted.pixels(rows[1]));
+        assert_eq!(s.count(rows[1], |p| p != BACKGROUND), 0, "its place");
+        assert_eq!((px(line.w), px(line.h)), (px(rows[0].w), 2));
+        assert_eq!(s.count(line, |p| p == ACCENT), px(rows[0].w) * 2);
+        assert_eq!(s.pixels(rows[0]), plain.pixels(rows[0]));
+        let right = s.geo.sidebar.w;
+        let outside = Rect::new(right, 0.0, WIN.0 as f32 - right, WIN.1 as f32);
+        assert_eq!(s.count(outside, |p| p != SENTINEL), 0);
+    }
+
+    #[test]
+    fn a_tab_dragged_from_past_the_fold_blanks_no_row_and_a_stranger_paints_nothing() {
+        let titles: Vec<String> = (0..40).map(|_| "HH".to_string()).collect();
+        let mut items: Vec<Item> = titles.iter().map(|t| item(t, false, false)).collect();
+        items[39].active = true;
+        let plain = shoot(32.0, wide(), &items, Hit::Content);
+        assert!(plain.geo.first > 1, "the fixture must overflow");
+        let rows = plain.geo.rows.clone();
+
+        let s = shoot_drag(32.0, wide(), &items, |geo| Drag {
+            tab: 1,
+            row: geo.rows[2],
+            line: None,
+        });
+        assert_eq!(s.bare(rows[2]), ROW_HOVER, "the held row");
+        let changed = differing(&s, &plain);
+        assert!(
+            changed.iter().all(|at| within(rows[2], *at)),
+            "a row was blanked for a tab that has none"
+        );
+
+        let stranger = shoot_drag(32.0, wide(), &items, |geo| Drag {
+            tab: 40,
+            row: geo.rows[2],
+            line: geo.slot_line(geo.first),
+        });
+        assert_eq!(differing(&stranger, &plain), []);
     }
 
     #[test]
