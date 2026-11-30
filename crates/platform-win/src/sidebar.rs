@@ -90,6 +90,7 @@ struct Canvas<'a> {
     h: usize,
     cw: f32,
     ch: f32,
+    small_w: f32,
     glyphs: &'a Glyphs,
 }
 
@@ -114,6 +115,22 @@ impl Canvas<'_> {
             px(x),
             px(y),
             cols * px(self.cw),
+            &shown,
+            fg,
+            bg,
+        );
+    }
+
+    fn small_text(&mut self, x: f32, y: f32, width: f32, text: &str, fg: u32, bg: u32) {
+        let cols = (width / self.small_w).floor().max(0.0) as usize;
+        let shown = fit(text, cols, self.glyphs.ellipsis);
+        self.renderer.draw_text_small(
+            self.buf,
+            self.w,
+            self.h,
+            px(x),
+            px(y),
+            cols * px(self.small_w),
             &shown,
             fg,
             bg,
@@ -198,7 +215,7 @@ impl Canvas<'_> {
                 }
             }
         }
-        self.text(text_x, y + self.ch, right - text_x, item.path, MUTED, bg);
+        self.small_text(text_x, y + self.ch, right - text_x, item.path, MUTED, bg);
 
         if shows_close {
             let (fg, back) = if close_hovered {
@@ -262,6 +279,7 @@ pub fn draw(
     glyphs: &Glyphs,
 ) {
     let (cw, ch) = renderer.cell_size();
+    let small_w = renderer.small_cell_size().0 as f32;
     let mut c = Canvas {
         renderer,
         buf,
@@ -269,6 +287,7 @@ pub fn draw(
         h: win.1,
         cw: cw as f32,
         ch: ch as f32,
+        small_w,
         glyphs,
     };
     c.fill(geo.sidebar, BACKGROUND);
@@ -325,6 +344,7 @@ mod tests {
         buf: Vec<u32>,
         geo: Geometry,
         cell: (f32, f32),
+        small: (f32, f32),
     }
 
     impl Shot {
@@ -355,7 +375,12 @@ mod tests {
 
         fn path_line(&self, row: Rect) -> Rect {
             let title = self.title_line(row);
-            Rect::new(title.x, title.y + self.cell.1, title.w, self.cell.1)
+            Rect::new(title.x, title.y + self.cell.1, title.w, self.small.1)
+        }
+
+        fn ink_height(&self, r: Rect, bg: u32) -> usize {
+            let (_, top, _, bottom) = self.margins(r, bg);
+            px(r.y + r.h) - px(r.y) - top - bottom
         }
 
         fn bare(&self, row: Rect) -> u32 {
@@ -452,6 +477,7 @@ mod tests {
         let font = std::fs::read(crate::FONT_PATH).expect("the system font");
         let mut renderer = Renderer::new(&font, font_px, &config::default_palette()).unwrap();
         let (cw, ch) = renderer.cell_size();
+        let (sw, sh) = renderer.small_cell_size();
         let metrics = crate::side_metrics(&renderer);
         let active = items.iter().position(|i| i.active).unwrap_or(0);
         let geo = geometry(window, sidebar, items.len(), active, metrics);
@@ -462,6 +488,7 @@ mod tests {
             buf,
             geo,
             cell: (cw as f32, ch as f32),
+            small: (sw as f32, sh as f32),
         }
     }
 
@@ -634,7 +661,7 @@ mod tests {
             },
             item("HH", true, false),
         ];
-        let (cw, ch) = cell(32.0);
+        let (cw, _) = cell(32.0);
         let s = shoot(32.0, tight(cw), &items, Hit::Content);
         let row = s.geo.rows[0];
         let inset = Rect::new(row.x + row.w - INSET, row.y, INSET, row.h);
@@ -646,8 +673,9 @@ mod tests {
         assert!(s.count(s.title_line(row), |p| p == TITLE) > 0);
         assert!(s.count(s.path_line(row), |p| p == MUTED) > 0);
 
-        for line in [s.title_line(row), s.path_line(row)] {
-            let cols = ((line.w - INSET) / cw).floor();
+        let columns = |line: Rect, cw: f32| ((line.w - INSET) / cw).floor();
+        for (line, (cw, ch)) in [(s.title_line(row), s.cell), (s.path_line(row), s.small)] {
+            let cols = columns(line, cw);
             let at = |col: f32| s.pixels(Rect::new(line.x + col * cw, line.y, cw, ch));
             assert_eq!(at(0.0), at(1.0), "two cells of the same letter differ");
             assert_ne!(at(cols - 1.0), at(0.0), "the last cell is not an ellipsis");
@@ -656,6 +684,10 @@ mod tests {
                 "the last cell is empty"
             );
         }
+        assert!(
+            columns(s.path_line(row), s.small.0) > columns(s.title_line(row), s.cell.0),
+            "the smaller path must hold more letters, or one advance passes for the other"
+        );
 
         let short = [item("HH", false, false), item("HH", true, false)];
         let under_long = shoot(32.0, wide(), &items, Hit::Row(0));
@@ -672,6 +704,112 @@ mod tests {
         assert_eq!(fit("abc", 1, '~'), "~");
         assert_eq!(fit("abc", 0, '~'), "");
         assert_eq!(fit("áéíóú", 4, '~'), "áéí~");
+    }
+
+    #[test]
+    fn the_path_is_set_smaller_than_the_title() {
+        for font_px in [12.0, 16.0, 24.0, 32.0] {
+            let items = [item("HH", false, false), item("HH", true, false)];
+            let s = shoot(font_px, wide(), &items, Hit::Content);
+            let row = s.geo.rows[0];
+            let title = s.title_line(row);
+            let under = title.y + title.h;
+            let below = Rect::new(title.x, under, title.w, row.y + row.h - under);
+
+            let title_ink = s.ink_height(title, BACKGROUND);
+            let path_ink = s.ink_height(below, BACKGROUND);
+            assert!(
+                path_ink < title_ink,
+                "{font_px}px: the path's H is {path_ink} tall, the title's {title_ink}"
+            );
+            let ratio = path_ink as f32 / title_ink as f32;
+            assert!(
+                (ratio - 0.8).abs() < 0.1,
+                "{font_px}px: the path's H is {path_ink} tall, the title's {title_ink}"
+            );
+            assert!(s.small.0 < s.cell.0 && s.small.1 < s.cell.1, "{font_px}px");
+        }
+    }
+
+    #[test]
+    fn the_path_stays_inside_its_row_and_its_own_line() {
+        for font_px in [12.0, 16.0, 24.0, 32.0] {
+            let only = |path| Item {
+                title: "HH",
+                path,
+                active: true,
+                activity: false,
+                cursor: None,
+            };
+            let s = shoot(font_px, wide(), &[only("Hg|jpqy_()")], Hit::Content);
+            let row = s.geo.rows[0];
+            let path = s.path_line(row);
+            let bottom = row.y + row.h;
+            assert_eq!(row.h, 2.0 * INSET + s.cell.1 + s.small.1, "{font_px}px");
+            assert_eq!(path.y + path.h, bottom - INSET, "{font_px}px");
+
+            assert!(
+                s.count(path, |p| p != ROW_ACTIVE) > 0,
+                "{font_px}px: no path"
+            );
+            let inset = Rect::new(row.x, path.y + path.h, row.w, INSET);
+            assert_eq!(
+                s.count(inset, |p| p != ROW_ACTIVE),
+                0,
+                "{font_px}px: the path ran into the bottom inset"
+            );
+            let under = Rect::new(row.x, bottom, row.w, s.geo.new_tab.y - bottom);
+            assert_eq!(
+                s.count(under, |p| p != BACKGROUND),
+                0,
+                "{font_px}px: the path left its row"
+            );
+
+            let bare = shoot(font_px, wide(), &[only("")], Hit::Content);
+            let title = s.title_line(row);
+            assert!(
+                s.pixels(title) == bare.pixels(title),
+                "{font_px}px: the path reached into the title line"
+            );
+        }
+    }
+
+    #[test]
+    fn the_title_is_still_drawn_in_the_cell_font() {
+        for font_px in [12.0, 16.0, 24.0, 32.0] {
+            let items = [item("Hg|Q", false, false), item("HH", true, false)];
+            let s = shoot(font_px, wide(), &items, Hit::Content);
+            let line = s.title_line(s.geo.rows[0]);
+
+            let font = std::fs::read(crate::FONT_PATH).expect("the system font");
+            let mut renderer = Renderer::new(&font, font_px, &config::default_palette()).unwrap();
+            let mut buf = vec![BACKGROUND; WIN.0 * WIN.1];
+            renderer.draw_text(
+                &mut buf,
+                WIN.0,
+                WIN.1,
+                px(line.x),
+                px(line.y),
+                px(line.w),
+                "Hg|Q",
+                TITLE,
+                BACKGROUND,
+            );
+            let expected = Shot {
+                buf,
+                geo: s.geo.clone(),
+                cell: s.cell,
+                small: s.small,
+            };
+            assert!(
+                expected.count(line, |p| p != BACKGROUND) > 0,
+                "{font_px}px: the reference is blank"
+            );
+            assert!(
+                s.pixels(line) == expected.pixels(line),
+                "{font_px}px: the title is not what the cell font draws"
+            );
+        }
     }
 
     #[test]
