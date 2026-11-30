@@ -366,8 +366,10 @@ impl Tree {
     pub fn split_towards(&mut self, pane: PaneId, zone: DropZone) -> Option<PaneId> {
         let node = self.find(pane)?;
         let new_pane = self.next_pane;
+        if !self.insert_beside(node, new_pane, zone) {
+            return None;
+        }
         self.next_pane += 1;
-        self.insert_beside(node, new_pane, zone);
         Some(new_pane)
     }
 
@@ -505,14 +507,21 @@ impl Tree {
         if pane == target || self.find(pane).is_none() || self.find(target).is_none() {
             return false;
         }
+        let saved = self.clone();
         if !self.detach(pane) {
+            *self = saved;
             return false;
         }
         // Detaching may have collapsed a branch, so the target is looked up again.
         let Some(target_node) = self.find(target) else {
+            *self = saved;
             return false;
         };
-        self.insert_beside(target_node, pane, zone);
+        // A refused insert would otherwise leave the detached pane nowhere.
+        if !self.insert_beside(target_node, pane, zone) {
+            *self = saved;
+            return false;
+        }
         true
     }
 
@@ -586,12 +595,28 @@ impl Tree {
         self.vacant.push(node);
     }
 
-    fn insert_beside(&mut self, target_node: NodeId, pane: PaneId, zone: DropZone) {
+    fn branches_above(&self, node: NodeId) -> usize {
+        let mut levels = 0;
+        let mut at = node;
+        while let Some(parent) = self.nodes[at].parent {
+            levels += 1;
+            at = parent;
+        }
+        levels
+    }
+
+    fn insert_beside(&mut self, target_node: NodeId, pane: PaneId, zone: DropZone) -> bool {
         let orientation = zone.orientation();
         let parent = self.nodes[target_node].parent;
         let same_axis = parent.is_some_and(|p| {
             matches!(&self.nodes[p].kind, Kind::Branch { orientation: o, .. } if *o == orientation)
         });
+
+        // `repaired` refuses a deeper shape, so a tree that grew past the limit
+        // would serialise to a session file no launch can read back.
+        if !same_axis && self.branches_above(target_node) >= MAX_SHAPE_DEPTH {
+            return false;
+        }
 
         if same_axis {
             let parent = parent.unwrap();
@@ -626,6 +651,7 @@ impl Tree {
                 flex: vec![0.5, 0.5],
             };
         }
+        true
     }
 
     /// Every draggable boundary, as hit targets `thickness` pixels wide.
@@ -1802,6 +1828,156 @@ mod tests {
             "a chain that would collapse to one pane is still not followed"
         );
     }
+
+    fn depth_of(shape: &Shape) -> usize {
+        match shape {
+            Shape::Leaf => 0,
+            Shape::Branch { children, .. } => 1 + children.iter().map(depth_of).max().unwrap_or(0),
+        }
+    }
+
+    /// Alternating splits, each one nesting a branch, until one more would not
+    /// fit. Returns the tree and the leaf at the bottom of the nesting.
+    fn at_the_nesting_limit() -> (Tree, PaneId) {
+        let mut t = Tree::new();
+        let mut leaf = 0;
+        for level in 0..MAX_SHAPE_DEPTH {
+            let zone = if level % 2 == 0 {
+                DropZone::Right
+            } else {
+                DropZone::Bottom
+            };
+            leaf = t
+                .split_towards(leaf, zone)
+                .unwrap_or_else(|| panic!("split {level} is still within the limit"));
+        }
+        (t, leaf)
+    }
+
+    /// Past the limit on purpose, which `from_shape` would refuse: a tree built
+    /// by an older build has to keep working.
+    fn grown_past_the_limit(levels: usize) -> (Tree, Vec<PaneId>) {
+        let mut t = Tree {
+            nodes: Vec::new(),
+            root: 0,
+            vacant: Vec::new(),
+            next_pane: 0,
+        };
+        let mut panes = Vec::new();
+        t.root = t.grow(&nested(levels), None, &mut panes);
+        (t, panes)
+    }
+
+    #[test]
+    fn splits_stop_one_short_of_a_shape_that_cannot_be_read_back() {
+        let (t, _) = at_the_nesting_limit();
+        assert_eq!(depth_of(&t.to_shape()), MAX_SHAPE_DEPTH);
+        assert_eq!(t.len(), MAX_SHAPE_DEPTH + 1);
+        assert!(
+            Tree::from_shape(&t.to_shape()).is_some(),
+            "the deepest reachable tree must still be readable"
+        );
+    }
+
+    #[test]
+    fn the_split_that_would_nest_past_the_limit_changes_nothing() {
+        let (mut t, deepest) = at_the_nesting_limit();
+        let shape = t.to_shape();
+        let panes = t.panes();
+        let rects = rects_in_leaf_order(&t);
+
+        assert_eq!(
+            t.split_towards(deepest, DropZone::Right),
+            None,
+            "a perpendicular split would nest one branch too many"
+        );
+        assert_eq!(t.to_shape(), shape, "the tree was left changed");
+        assert_eq!(t.panes(), panes, "the panes were left changed");
+        assert_eq!(rects_in_leaf_order(&t), rects);
+
+        // The refused pane id must not have been spent either.
+        let next = t.split_towards(deepest, DropZone::Bottom).expect("a split");
+        assert_eq!(next, panes.len() as PaneId);
+    }
+
+    #[test]
+    fn a_split_on_the_axis_it_already_sits_on_still_works_at_the_limit() {
+        let (mut t, deepest) = at_the_nesting_limit();
+        let new = t
+            .split_towards(deepest, DropZone::Bottom)
+            .expect("joining a branch nests nothing");
+        assert_eq!(depth_of(&t.to_shape()), MAX_SHAPE_DEPTH);
+        assert!(Tree::from_shape(&t.to_shape()).is_some());
+
+        let l = t.layout(AREA);
+        assert_close(l[&deepest].h, l[&new].h);
+        assert_close(l[&deepest].w, l[&new].w);
+    }
+
+    #[test]
+    fn a_move_that_would_nest_past_the_limit_changes_nothing() {
+        let (mut t, deepest) = at_the_nesting_limit();
+        // A third child, so detaching it collapses no branch and the target
+        // stays as deep as it was.
+        let third = t.split_towards(deepest, DropZone::Bottom).expect("a split");
+        let shape = t.to_shape();
+        let panes = t.panes();
+
+        assert!(
+            !t.move_pane(third, deepest, DropZone::Right),
+            "a perpendicular drop would nest one branch too many"
+        );
+        assert_eq!(t.to_shape(), shape, "the tree was left changed");
+        assert_eq!(t.panes(), panes, "a pane was detached and never put back");
+    }
+
+    #[test]
+    fn a_tree_deeper_than_the_limit_keeps_working() {
+        let levels = MAX_SHAPE_DEPTH + 4;
+        let (mut t, panes) = grown_past_the_limit(levels);
+        assert_eq!(depth_of(&t.to_shape()), levels);
+        assert_eq!(t.layout(AREA).len(), panes.len());
+
+        // `nested` makes the innermost branch Horizontal, and the deepest leaf
+        // is its last child.
+        let deepest = *panes.last().expect("a pane");
+        assert_eq!(
+            t.split_towards(deepest, DropZone::Bottom),
+            None,
+            "an already too deep tree must not be deepened further"
+        );
+        assert!(
+            t.split_towards(deepest, DropZone::Right).is_some(),
+            "joining an existing branch must not be refused"
+        );
+
+        for pane in t.panes() {
+            let alone = t.len() == 1;
+            assert_eq!(t.close(pane), !alone, "closing {pane}");
+        }
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.layout(AREA)[&t.panes()[0]], AREA);
+    }
+
+    #[test]
+    fn nesting_splits_never_outgrow_what_can_be_read_back() {
+        let (mut t, mut leaf) = at_the_nesting_limit();
+        for level in 0..200 {
+            let zone = if level % 2 == 0 {
+                DropZone::Right
+            } else {
+                DropZone::Bottom
+            };
+            if let Some(new) = t.split_towards(leaf, zone) {
+                leaf = new;
+            }
+            assert!(
+                Tree::from_shape(&t.to_shape()).is_some(),
+                "after {level} further splits the tree no longer reads back"
+            );
+        }
+        assert!(depth_of(&t.to_shape()) <= MAX_SHAPE_DEPTH);
+    }
 }
 
 #[cfg(test)]
@@ -1836,6 +2012,11 @@ mod fuzz {
 
         let rects = t.layout(area);
         assert_eq!(rects.len(), panes.len(), "layout and tree disagree");
+
+        assert!(
+            Tree::from_shape(&t.to_shape()).is_some(),
+            "the tree serialises to a shape it cannot read back"
+        );
 
         let total: f32 = rects.values().map(|r| r.w * r.h).sum();
         assert!(
