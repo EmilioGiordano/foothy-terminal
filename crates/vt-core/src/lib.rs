@@ -139,6 +139,12 @@ impl Terminal {
         self.osc.marks().last_exit
     }
 
+    /// The command the shell said it was starting, while it runs. A shell that
+    /// never says leaves this `None` and the state marks still work.
+    pub fn command_name(&self) -> Option<&str> {
+        self.osc.marks().command.as_deref()
+    }
+
     fn pump(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             self.pending.push(event);
@@ -438,8 +444,11 @@ mod tests {
         assert_eq!(t.command_state(), CommandState::Idle);
         assert_eq!(t.last_exit(), None);
 
-        t.feed(b"ab\x1b]133;C\x1b\\cd");
+        assert_eq!(t.command_name(), None);
+
+        t.feed(b"ab\x1b]133;C;cmd=claude\x1b\\cd");
         assert_eq!(t.command_state(), CommandState::Running);
+        assert_eq!(t.command_name(), Some("claude"));
         assert_eq!(t.line_text(0), "abcd");
         assert_eq!(t.cursor(), (0, 4));
         assert_eq!(
@@ -452,6 +461,7 @@ mod tests {
         t.feed(b"ef\x1b]133;D;3\x07gh");
         assert_eq!(t.command_state(), CommandState::Idle);
         assert_eq!(t.last_exit(), Some(3));
+        assert_eq!(t.command_name(), None, "nothing is running any more");
         assert_eq!(t.line_text(0), "abcdefgh");
     }
 
