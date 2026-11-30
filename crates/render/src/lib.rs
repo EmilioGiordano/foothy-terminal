@@ -1346,27 +1346,36 @@ mod tests {
         let mut r = renderer();
         let (cw, ch) = r.cell_size();
         let (w, h) = (cw * 8, ch * 3);
-        // Two letters inside an icon box: the font's own size would not fit.
-        let area = (cw, ch, 2 * cw - 6, ch - 6);
-        let mut buf = vec![SENTINEL; w * h];
-        r.draw_fitted(&mut buf, w, h, area, "Cx", DEFAULT_FG, DEFAULT_BG);
-        let (ax, ay, aw, ah) = area;
-        let mut ink = Vec::new();
-        for y in 0..h {
-            for x in 0..w {
-                if buf[y * w + x] != SENTINEL {
-                    ink.push((x, y));
+        let ink = |buf: &[u32]| {
+            let mut out = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    if buf[y * w + x] != SENTINEL {
+                        out.push((x, y));
+                    }
                 }
             }
-        }
-        assert!(ink.len() > 8, "nothing was drawn: {ink:?}");
-        for (x, y) in &ink {
-            assert!(
-                (ax..ax + aw).contains(x) && (ay..ay + ah).contains(y),
-                "fitted text painted {x},{y} outside {area:?}"
-            );
-        }
-        let px = r.fitted_px(aw, ah, 2);
+            out
+        };
+        let inside = |ink: &[(usize, usize)], area: (usize, usize, usize, usize)| {
+            let (ax, ay, aw, ah) = area;
+            for (x, y) in ink {
+                assert!(
+                    (ax..ax + aw).contains(x) && (ay..ay + ah).contains(y),
+                    "fitted text painted {x},{y} outside {area:?}"
+                );
+            }
+        };
+
+        // Two letters in a box two cells wide: at the cell font they would
+        // need every pixel of it, leaving none for the box drawn around them.
+        let area = (cw, ch, 2 * cw - 6, ch);
+        let mut buf = vec![SENTINEL; w * h];
+        r.draw_fitted(&mut buf, w, h, area, "Cx", DEFAULT_FG, DEFAULT_BG);
+        let drawn = ink(&buf);
+        assert!(drawn.len() > 8, "nothing was drawn: {drawn:?}");
+        inside(&drawn, area);
+        let px = r.fitted_px(area.2, area.3, 2);
         assert!(
             px < r.font_size(),
             "{px} is not smaller than the cell font {}",
@@ -1374,13 +1383,19 @@ mod tests {
         );
         assert!(px >= MIN_FONT_PX, "{px}");
 
-        let both: Vec<(usize, usize)> = ink.clone();
-        let left = both.iter().filter(|(x, _)| *x < ax + aw / 2).count();
-        let right = both.len() - left;
+        let half = area.0 + area.2 / 2;
+        let left = drawn.iter().filter(|(x, _)| *x < half).count();
         assert!(
-            left > 0 && right > 0,
+            left > 0 && left < drawn.len(),
             "only one of the two letters is drawn"
         );
+
+        // Smaller than the smallest font: what cannot be shrunk is clipped.
+        let tiny = (cw, ch, 4, 5);
+        let mut buf = vec![SENTINEL; w * h];
+        r.draw_fitted(&mut buf, w, h, tiny, "Cx", DEFAULT_FG, DEFAULT_BG);
+        assert_eq!(r.fitted_px(tiny.2, tiny.3, 2), MIN_FONT_PX);
+        inside(&ink(&buf), tiny);
     }
 
     #[test]
