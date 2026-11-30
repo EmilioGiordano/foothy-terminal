@@ -49,6 +49,22 @@ impl App {
     }
 }
 
+impl Icon {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cli(App::Claude) => "Claude",
+            Self::Cli(App::Antigravity) => "Antigravity",
+            Self::Cli(App::OpenCode) => "OpenCode",
+            Self::Cli(App::Cursor) => "Cursor",
+            Self::Cli(App::Codex) => "Codex",
+            Self::Cli(App::Gemini) => "Gemini",
+            Self::Shell(Place::Repo) => "Git repository",
+            Self::Shell(Place::Home) => "Home directory",
+            Self::Shell(Place::Folder) => "Shell",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +102,24 @@ mod tests {
     fn a_plain_shell_without_a_known_cli_is_recognised_as_no_cli_at_all() {
         assert_eq!(App::pick(&names(&[(1, "git.exe")])), None);
         assert_eq!(App::pick(&[]), None);
+    }
+    #[test]
+    fn every_icon_has_its_own_ascii_label() {
+        let icons = [
+            Icon::Cli(App::Claude),
+            Icon::Cli(App::Antigravity),
+            Icon::Cli(App::OpenCode),
+            Icon::Cli(App::Cursor),
+            Icon::Cli(App::Codex),
+            Icon::Cli(App::Gemini),
+            Icon::Shell(Place::Repo),
+            Icon::Shell(Place::Home),
+            Icon::Shell(Place::Folder),
+        ];
+        let mut labels: Vec<&str> = icons.iter().map(|i| i.label()).collect();
+        assert!(labels.iter().all(|l| l.is_ascii()), "{labels:?}");
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), icons.len());
     }
 }
