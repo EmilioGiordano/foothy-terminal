@@ -487,6 +487,7 @@ fn side_metrics(renderer: &Renderer) -> Metrics {
     Metrics {
         cell_w: cell_w as f32,
         cell_h: cell_h as f32,
+        path_h: cell_h as f32,
         edge_hit: DIVIDER_HIT,
     }
 }

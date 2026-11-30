@@ -158,6 +158,7 @@ impl Sidebar {
 pub struct Metrics {
     pub cell_w: f32,
     pub cell_h: f32,
+    pub path_h: f32,
     pub edge_hit: f32,
 }
 
@@ -224,7 +225,7 @@ pub fn geometry(
         (
             side.x + PAD_X,
             (side.w - 2.0 * PAD_X - BORDER).max(0.0),
-            2.0 * metrics.cell_h + 2.0 * INSET,
+            metrics.cell_h + metrics.path_h + 2.0 * INSET,
             metrics.cell_h + 2.0 * INSET,
         )
     };
@@ -323,10 +324,11 @@ mod tests {
     const METRICS: Metrics = Metrics {
         cell_w: 10.0,
         cell_h: 19.0,
+        path_h: 15.0,
         edge_hit: 8.0,
     };
 
-    const ROW_H: f32 = 2.0 * 19.0 + 2.0 * INSET;
+    const ROW_H: f32 = 19.0 + 15.0 + 2.0 * INSET;
 
     fn expanded(width: f32) -> Sidebar {
         Sidebar {

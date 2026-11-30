@@ -316,7 +316,7 @@ pub fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layout::tabs::{Metrics, Sidebar, geometry};
+    use layout::tabs::{Sidebar, geometry};
 
     const SENTINEL: u32 = 0x0012_3456;
     const WIN: (usize, usize) = (900, 700);
@@ -452,11 +452,7 @@ mod tests {
         let font = std::fs::read(crate::FONT_PATH).expect("the system font");
         let mut renderer = Renderer::new(&font, font_px, &config::default_palette()).unwrap();
         let (cw, ch) = renderer.cell_size();
-        let metrics = Metrics {
-            cell_w: cw as f32,
-            cell_h: ch as f32,
-            edge_hit: 8.0,
-        };
+        let metrics = crate::side_metrics(&renderer);
         let active = items.iter().position(|i| i.active).unwrap_or(0);
         let geo = geometry(window, sidebar, items.len(), active, metrics);
         let glyphs = Glyphs::pick(|c| renderer.has_glyph(c), 'x', '|');
