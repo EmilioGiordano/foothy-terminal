@@ -114,8 +114,7 @@ impl Default for Strip {
 pub const MIN_WIDTH: f32 = 160.0;
 pub const MAX_WIDTH: f32 = 380.0;
 pub const DEFAULT_WIDTH: f32 = 216.0;
-pub const RAIL_WIDTH: f32 = 52.0;
-pub const RAIL_SQUARE: f32 = 38.0;
+pub const COLLAPSED_WIDTH: f32 = 132.0;
 pub const PAD_X: f32 = 6.0;
 pub const PAD_Y: f32 = 8.0;
 pub const ROW_GAP: f32 = 2.0;
@@ -147,7 +146,7 @@ impl Default for Sidebar {
 impl Sidebar {
     pub fn shown_width(&self) -> f32 {
         if self.collapsed {
-            RAIL_WIDTH
+            COLLAPSED_WIDTH
         } else {
             clamp_width(self.width)
         }
@@ -215,10 +214,10 @@ pub fn geometry(
 
     let (x, w, row_h, button_h) = if sidebar.collapsed {
         (
-            side.x + ((RAIL_WIDTH - RAIL_SQUARE) / 2.0).floor(),
-            RAIL_SQUARE,
-            RAIL_SQUARE,
-            RAIL_SQUARE,
+            side.x + PAD_X,
+            (side.w - 2.0 * PAD_X - BORDER).max(0.0),
+            metrics.cell_h + 2.0 * INSET,
+            metrics.cell_h + 2.0 * INSET,
         )
     } else {
         (
@@ -589,17 +588,20 @@ mod tests {
     }
 
     #[test]
-    fn rail_squares_are_38_and_centred_in_the_rail() {
+    fn collapsed_rows_are_one_line_wide_enough_for_an_icon_and_a_path_tail() {
         let g = geometry(WINDOW, rail(), 3, 0, METRICS);
+        assert_eq!(g.sidebar.w, COLLAPSED_WIDTH);
         assert_eq!(g.rows.len(), 3);
+        let row_h = 19.0 + 2.0 * INSET;
         for (i, row) in g.rows.iter().enumerate() {
-            assert_eq!((row.w, row.h), (38.0, 38.0), "square {i}");
-            assert_eq!(row.x, 7.0, "square {i}");
-            assert_eq!(row.y, PAD_Y + i as f32 * 40.0, "square {i}");
+            assert_eq!(row.x, PAD_X, "row {i}");
+            assert_eq!(row.w, COLLAPSED_WIDTH - 2.0 * PAD_X - BORDER, "row {i}");
+            assert_eq!(row.h, row_h, "row {i}");
+            assert_eq!(row.y, PAD_Y + i as f32 * (row_h + ROW_GAP), "row {i}");
         }
-        assert_eq!((g.new_tab.w, g.new_tab.h), (38.0, 38.0));
-        assert_eq!((g.toggle.w, g.toggle.h), (38.0, 38.0));
-        assert_eq!(g.new_tab.x, 7.0);
+        assert_eq!((g.new_tab.w, g.new_tab.h), (g.rows[0].w, row_h));
+        assert_eq!((g.toggle.w, g.toggle.h), (g.rows[0].w, row_h));
+        assert_eq!(g.new_tab.x, PAD_X);
     }
 
     #[test]
