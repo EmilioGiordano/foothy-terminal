@@ -156,6 +156,7 @@ fn windows_path(path: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::CommandState::{self, Idle, Running};
 
     fn osc7(uri: &str) -> Vec<u8> {
         format!("\x1b]7;{uri}\x1b\\").into_bytes()
@@ -427,5 +428,200 @@ mod tests {
             s.feed(&osc7("file:///C:/still/alive")),
             path(r"C:\still\alive")
         );
+    }
+
+    fn mark(body: &str) -> Vec<u8> {
+        format!("\x1b]133;{body}\x1b\\").into_bytes()
+    }
+
+    fn shell(s: &Scanner) -> (CommandState, Option<i32>) {
+        (s.marks().state, s.marks().last_exit)
+    }
+
+    #[test]
+    fn a_command_mark_moves_the_state_with_either_terminator() {
+        let mut s = scanner();
+        assert_eq!(shell(&s), (Idle, None));
+        assert_eq!(s.feed(&mark("C")), None, "a mark is not a directory");
+        assert_eq!(shell(&s), (Running, None));
+        assert_eq!(s.feed(b"\x1b]133;D;3\x07"), None);
+        assert_eq!(shell(&s), (Idle, Some(3)));
+        s.feed(b"\x1b]133;C\x07");
+        assert_eq!(shell(&s), (Running, Some(3)));
+        s.feed(&mark("A"));
+        assert_eq!(shell(&s), (Idle, Some(3)));
+    }
+
+    #[test]
+    fn a_mark_split_anywhere_across_reads_lands_once_it_is_whole() {
+        let bytes = mark("D;42");
+        for cut in 1..bytes.len() {
+            let mut s = scanner();
+            s.feed(&mark("C"));
+            s.feed(&bytes[..cut]);
+            assert_eq!(shell(&s), (Running, None), "cut at {cut}: too early");
+            s.feed(&bytes[cut..]);
+            assert_eq!(shell(&s), (Idle, Some(42)), "cut at {cut}");
+        }
+
+        let mut s = scanner();
+        for byte in mark("C") {
+            assert_eq!(shell(&s), (Idle, None), "before the last byte");
+            s.feed(&[byte]);
+        }
+        assert_eq!(shell(&s), (Running, None), "one byte per read");
+    }
+
+    #[test]
+    fn marks_in_one_read_apply_in_order_and_do_not_hide_a_directory() {
+        let mut s = scanner();
+        let mut bytes = mark("D;7");
+        bytes.extend(mark("A"));
+        bytes.extend(osc7("file:///C:/here"));
+        bytes.extend(b"prompt> ");
+        bytes.extend(mark("B"));
+        bytes.extend(b"make\r\n");
+        bytes.extend(mark("C"));
+        assert_eq!(s.feed(&bytes), path(r"C:\here"));
+        assert_eq!(shell(&s), (Running, Some(7)));
+
+        let mut bytes = mark("C");
+        bytes.extend(b"output");
+        bytes.extend(mark("D;0"));
+        assert_eq!(s.feed(&bytes), None);
+        assert_eq!(shell(&s), (Idle, Some(0)), "the last mark of a read wins");
+    }
+
+    #[test]
+    fn sequences_that_only_look_like_a_mark_are_ignored() {
+        let mut s = scanner();
+        for bytes in [
+            &b"\x1b]1337;C\x07"[..],
+            b"\x1b]13;3;C\x07",
+            b"\x1b]133C\x07",
+            b"\x1b]133\x07",
+            b"\x1b]133:C\x07",
+            b"\x1b]0;133;C\x07",
+            b"\x1b]7;133;C\x07",
+            b"\x1b] 133;C\x07",
+            b"\x1b[133;C\x07",
+            b"\x1bP133;C\x1b\\",
+            b"]133;C\x07",
+            b"133;C\x07",
+        ] {
+            s.feed(bytes);
+            assert_eq!(
+                shell(&s),
+                (Idle, None),
+                "{:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        s.feed(&mark("C"));
+        assert_eq!(shell(&s), (Running, None));
+    }
+
+    #[test]
+    fn a_mark_that_is_cut_short_is_dropped() {
+        let mut s = scanner();
+        s.feed(b"\x1b]133;C\x1bx\x07");
+        assert_eq!(shell(&s), (Idle, None), "ESC x");
+        s.feed(b"\x1b]133;C\x18\x07");
+        assert_eq!(shell(&s), (Idle, None), "CAN");
+        s.feed(b"\x1b]133;C\x1a\x1b\\");
+        assert_eq!(shell(&s), (Idle, None), "SUB");
+        s.feed(b"\x1b]133;C");
+        assert_eq!(shell(&s), (Idle, None), "no terminator yet");
+        s.feed(b"\x1b]133;D;9\x07");
+        assert_eq!(shell(&s), (Idle, Some(9)), "a new sequence starts over");
+        s.feed(b"\x1b]133;D;5\x1b]133;C\x07");
+        assert_eq!(shell(&s), (Running, Some(9)), "the D mark never ended");
+        s.feed(b"\x1b]133;\x00D\x1f;6\x07");
+        assert_eq!(
+            shell(&s),
+            (Idle, Some(6)),
+            "vte skips C0 bytes inside an OSC, so the scanner does too"
+        );
+    }
+
+    #[test]
+    fn an_oversized_mark_is_dropped_and_holds_no_more_than_the_cap() {
+        let mut s = scanner();
+        let fits = format!("C;{}", "a".repeat(MAX_PAYLOAD - 4 - 2));
+        assert_eq!(fits.len() + 4, MAX_PAYLOAD);
+        s.feed(&mark(&fits));
+        assert_eq!(shell(&s), (Running, None), "the cap itself fits");
+        s.feed(&mark("D;1"));
+
+        s.feed(&mark(&format!("{fits}a")));
+        assert_eq!(shell(&s), (Idle, Some(1)), "one byte over");
+
+        s.feed(b"\x1b]133;D;");
+        for _ in 0..256 {
+            s.feed(&[b'9'; 4096]);
+            assert!(s.payload.len() <= MAX_PAYLOAD, "{}", s.payload.len());
+            assert!(s.payload.capacity() <= 2 * MAX_PAYLOAD);
+        }
+        s.feed(b"\x07");
+        assert_eq!(shell(&s), (Idle, Some(1)), "truncated, so not a mark");
+        s.feed(&mark("C"));
+        assert_eq!(shell(&s), (Running, Some(1)));
+    }
+
+    #[test]
+    fn hostile_marks_never_panic_and_leave_the_scanner_usable() {
+        const PIECES: [&[u8]; 20] = [
+            b"\x1b]133;",
+            b"\x1b]133;C",
+            b"\x1b]133;D;",
+            b"\x1b]",
+            b"\x1b",
+            b"\x1b\\",
+            b"\x07",
+            b"\x18",
+            b"\x00",
+            b"133;",
+            b"A",
+            b"C",
+            b"D",
+            b";",
+            b"-",
+            b"7",
+            b"99999999999",
+            b"\xff",
+            b"\xd9\xa3",
+            b"text",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let mut stream = Vec::new();
+        while stream.len() < 400_000 {
+            stream.extend_from_slice(PIECES[next(PIECES.len())]);
+        }
+
+        let mut s = scanner();
+        let (mut flips, mut codes) = (0, 0);
+        let mut rest = &stream[..];
+        while !rest.is_empty() {
+            let (chunk, tail) = rest.split_at(next(64).min(rest.len()));
+            rest = tail;
+            let before = shell(&s);
+            s.feed(chunk);
+            flips += (shell(&s).0 != before.0) as usize;
+            codes += (shell(&s).1 != before.1) as usize;
+            assert!(s.payload.len() <= MAX_PAYLOAD);
+        }
+        assert!(flips >= 100, "the stream must hold real marks: {flips}");
+        assert!(codes >= 100, "the stream must hold real codes: {codes}");
+        s.feed(b"\x07");
+        s.feed(&mark("C"));
+        assert_eq!(shell(&s).0, Running);
+        s.feed(&mark("D;4"));
+        assert_eq!(shell(&s), (Idle, Some(4)));
     }
 }
