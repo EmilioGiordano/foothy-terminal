@@ -120,6 +120,8 @@ pub const PAD_Y: f32 = 8.0;
 pub const ROW_GAP: f32 = 2.0;
 pub const BORDER: f32 = 1.0;
 pub const INSET: f32 = 4.0;
+pub const TOOLTIP_GAP: f32 = 10.0;
+pub const TOOLTIP_PAD: f32 = 6.0;
 
 pub fn clamp_width(width: f32) -> f32 {
     if width.is_nan() {
@@ -278,6 +280,28 @@ impl Geometry {
     pub fn close(&self, row: Rect) -> Rect {
         let w = self.close_w.min(row.w);
         Rect::new(row.right() - w, row.y + INSET, w, self.close_h)
+    }
+
+    pub fn tooltip(
+        &self,
+        window: Rect,
+        tab: usize,
+        cell: (f32, f32),
+        cols: usize,
+        lines: usize,
+    ) -> Option<Rect> {
+        if !self.collapsed || cols == 0 || lines == 0 {
+            return None;
+        }
+        let row = self.row(tab)?;
+        let w = cols as f32 * cell.0 + 2.0 * TOOLTIP_PAD;
+        let h = lines as f32 * cell.1 + 2.0 * TOOLTIP_PAD;
+        if w > window.w || h > window.h {
+            return None;
+        }
+        let x = (self.sidebar.right() + TOOLTIP_GAP).min(window.right() - w);
+        let y = row.y.min(window.bottom() - h);
+        Some(Rect::new(x, y, w, h))
     }
 
     /// The edge is tested first: half of its hit area lies outside the sidebar.
@@ -605,6 +629,60 @@ mod tests {
         assert_eq!((g.new_tab.w, g.new_tab.h), (g.rows[0].w, row_h));
         assert_eq!((g.toggle.w, g.toggle.h), (g.rows[0].w, row_h));
         assert_eq!(g.new_tab.x, PAD_X);
+    }
+
+    const CELL: (f32, f32) = (METRICS.cell_w, METRICS.cell_h);
+
+    #[test]
+    fn a_tooltip_opens_beside_the_rail_row_it_explains() {
+        let g = geometry(WINDOW, rail(), 3, 0, METRICS);
+        let tip = g.tooltip(WINDOW, 1, CELL, 20, 3).expect("a tooltip");
+        assert_eq!(tip.x, g.sidebar.right() + TOOLTIP_GAP);
+        assert_eq!(tip.y, g.rows[1].y);
+        assert_eq!(tip.w, 20.0 * CELL.0 + 2.0 * TOOLTIP_PAD);
+        assert_eq!(tip.h, 3.0 * CELL.1 + 2.0 * TOOLTIP_PAD);
+
+        assert_eq!(g.tooltip(WINDOW, 1, CELL, 0, 3), None, "nothing to say");
+        assert_eq!(g.tooltip(WINDOW, 1, CELL, 20, 0), None, "no lines");
+        assert_eq!(g.tooltip(WINDOW, 7, CELL, 20, 3), None, "no such row");
+        let open = geometry(WINDOW, expanded(DEFAULT_WIDTH), 3, 0, METRICS);
+        assert_eq!(
+            open.tooltip(WINDOW, 1, CELL, 20, 3),
+            None,
+            "an expanded row already shows its title and path"
+        );
+    }
+
+    #[test]
+    fn a_tooltip_at_the_bottom_row_rides_up_instead_of_leaving_the_window() {
+        let g = geometry(WINDOW, rail(), 40, 39, METRICS);
+        let last = g.rows.len() - 1;
+        let tall = g
+            .tooltip(WINDOW, g.first + last, CELL, 20, 20)
+            .expect("a tooltip");
+        assert!(tall.y < g.rows[last].y, "{tall:?}");
+        assert_eq!(tall.bottom(), WINDOW.bottom());
+        assert!(tall.y >= WINDOW.y, "{tall:?}");
+    }
+
+    #[test]
+    fn a_tooltip_too_big_for_the_window_is_not_placed_at_all() {
+        let small = Rect::new(300.0, 200.0, 400.0, 300.0);
+        let g = geometry(small, rail(), 2, 0, METRICS);
+        assert_eq!(
+            g.tooltip(small, 0, CELL, 60, 3),
+            None,
+            "wider than the window"
+        );
+        assert_eq!(g.tooltip(small, 0, CELL, 20, 20), None, "taller than it");
+
+        let tip = g.tooltip(small, 0, CELL, 38, 3).expect("a tooltip");
+        assert!(tip.x >= small.x, "{tip:?}");
+        assert_eq!(tip.right(), small.right(), "pushed back inside");
+        assert!(
+            tip.y >= small.y && tip.bottom() <= small.bottom(),
+            "{tip:?}"
+        );
     }
 
     #[test]
