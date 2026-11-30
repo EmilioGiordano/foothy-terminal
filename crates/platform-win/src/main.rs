@@ -2,6 +2,7 @@
 // eprintln diagnostics still have somewhere to go.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apps;
 mod chrome;
 mod clipboard;
 mod config_file;

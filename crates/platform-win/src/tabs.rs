@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use input::Key;
 use input::field::Field;
 use layout::Rect;
 use layout::tabs::{Strip, TabId};
 
+use crate::apps::App;
 use crate::panes::Panes;
+use crate::process;
 use crate::sidebar::Item;
 
 #[derive(Default)]
@@ -17,6 +19,7 @@ struct Meta {
     path: String,
     name: Option<String>,
     activity: bool,
+    app: App,
 }
 
 impl Meta {
@@ -131,12 +134,15 @@ pub struct Reaped {
     pub switched: bool,
 }
 
+const APP_SCAN_EVERY: Duration = Duration::from_millis(1000);
+
 pub struct Tabs {
     strip: Strip,
     background: HashMap<TabId, Panes>,
     meta: HashMap<TabId, Meta>,
     home: Option<PathBuf>,
     rename: Option<Rename>,
+    scanned_at: Option<Instant>,
 }
 
 impl Tabs {
@@ -149,6 +155,7 @@ impl Tabs {
             meta,
             home,
             rename: None,
+            scanned_at: None,
         }
     }
 
@@ -170,14 +177,35 @@ impl Tabs {
 
     fn refresh(&mut self, active: &Panes) {
         let shown = self.strip.active();
-        for (id, meta) in &mut self.meta {
+        let now = Instant::now();
+        let scan = self
+            .scanned_at
+            .is_none_or(|at| now.duration_since(at) >= APP_SCAN_EVERY);
+        if scan {
+            self.scanned_at = Some(now);
+        }
+        let mut seen: Vec<(TabId, Option<PathBuf>, Option<App>)> = Vec::new();
+        for id in self.meta.keys() {
             let panes = if *id == shown {
                 Some(active)
             } else {
                 self.background.get(id)
             };
-            if let Some(panes) = panes {
-                meta.show(panes.dir(), self.home.as_deref());
+            let Some(panes) = panes else { continue };
+            let app = scan.then(|| {
+                panes
+                    .focused_pid()
+                    .map(|pid| App::pick(&process::descendants(&[pid])))
+                    .unwrap_or_default()
+            });
+            seen.push((*id, panes.dir().map(Path::to_path_buf), app));
+        }
+        for (id, dir, app) in &seen {
+            if let Some(meta) = self.meta.get_mut(id) {
+                meta.show(dir.as_deref(), self.home.as_deref());
+                if let Some(app) = app {
+                    meta.app = *app;
+                }
             }
         }
     }
@@ -202,6 +230,7 @@ impl Tabs {
                     active: *id == shown,
                     activity: meta.activity,
                     cursor: edit.map(|r| r.field.cursor()),
+                    app: meta.app,
                 })
             })
             .collect()

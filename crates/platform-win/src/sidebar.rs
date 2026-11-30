@@ -2,6 +2,7 @@ use layout::Rect;
 use layout::tabs::{Geometry, Hit, INSET};
 use render::Renderer;
 
+use crate::apps::App;
 use crate::{CLOSE_HOVER, DIVIDER_COLOR};
 
 pub const BACKGROUND: u32 = 0x001a_2f38;
@@ -20,6 +21,7 @@ const RAIL_BAR: f32 = 2.0;
 const NEW_TAB: &str = "New tab";
 const NEW_TAB_KEYS: &str = "Ctrl+Shift+T";
 const COLLAPSE: &str = "Collapse";
+const EXPAND: &str = "Expand";
 const COLLAPSE_KEYS: &str = "Ctrl+Shift+B";
 const KEYS_GAP: usize = 2;
 
@@ -29,6 +31,19 @@ pub struct Item<'a> {
     pub active: bool,
     pub activity: bool,
     pub cursor: Option<usize>,
+    pub app: App,
+}
+
+pub fn app_color(app: App) -> u32 {
+    match app {
+        App::Claude => 0x00d9_7757,
+        App::Antigravity => 0x008a_b4f8,
+        App::OpenCode => 0x00e8_e8e8,
+        App::Cursor => 0x00ff_ffff,
+        App::Codex => 0x0010_a37f,
+        App::Gemini => 0x00b3_88ff,
+        App::Shell => BUTTON_TEXT,
+    }
 }
 
 /// Picked at runtime: a font without the glyph draws tofu instead.
@@ -38,6 +53,27 @@ pub struct Glyphs {
     pub ellipsis: char,
     pub collapse: char,
     pub expand: char,
+    pub claude: char,
+    pub antigravity: char,
+    pub opencode: char,
+    pub cursor: char,
+    pub codex: char,
+    pub gemini: char,
+    pub shell: char,
+}
+
+impl Glyphs {
+    pub fn app(&self, app: App) -> char {
+        match app {
+            App::Claude => self.claude,
+            App::Antigravity => self.antigravity,
+            App::OpenCode => self.opencode,
+            App::Cursor => self.cursor,
+            App::Codex => self.codex,
+            App::Gemini => self.gemini,
+            App::Shell => self.shell,
+        }
+    }
 }
 
 impl Glyphs {
@@ -55,6 +91,13 @@ impl Glyphs {
             ellipsis: first(['…', '.']),
             collapse: first(['«', '<']),
             expand: first(['»', '>']),
+            claude: first(['✳', '*']),
+            antigravity: first(['▲', '^']),
+            opencode: first(['◆', 'O']),
+            cursor: 'C',
+            codex: first(['⬡', '@']),
+            gemini: first(['✦', '+']),
+            shell: '>',
         }
     }
 }
@@ -71,12 +114,22 @@ pub fn fit(text: &str, cols: usize, ellipsis: char) -> String {
     out
 }
 
-fn first_shown(cursor: usize, cols: usize) -> usize {
-    (cursor + 1).saturating_sub(cols)
+pub fn tail(text: &str, cols: usize, ellipsis: char) -> String {
+    if text.chars().count() <= cols {
+        return text.to_string();
+    }
+    if cols == 0 {
+        return String::new();
+    }
+    let skip = text.chars().count() - (cols - 1);
+    let mut out = String::new();
+    out.push(ellipsis);
+    out.extend(text.chars().skip(skip));
+    out
 }
 
-pub fn initials(title: &str, cols: usize) -> String {
-    title.chars().take(cols.min(2)).collect()
+fn first_shown(cursor: usize, cols: usize) -> usize {
+    (cursor + 1).saturating_sub(cols)
 }
 
 fn px(v: f32) -> usize {
@@ -125,13 +178,6 @@ impl Canvas<'_> {
         self.text(x, y, self.cw, glyph.encode_utf8(&mut one), fg, bg);
     }
 
-    fn centred(&mut self, r: Rect, text: &str, fg: u32, bg: u32) {
-        let wide = text.chars().count() as f32 * self.cw;
-        let x = r.x + ((r.w - wide) / 2.0).max(0.0);
-        let y = r.y + ((r.h - self.ch) / 2.0).max(0.0);
-        self.text(x, y, r.w, text, fg, bg);
-    }
-
     fn dot(&mut self, x: f32, y: f32) {
         let (x, y) = (px(x), px(y));
         let mut fill = |area| {
@@ -177,7 +223,15 @@ impl Canvas<'_> {
             self.dot(row.x + slack(self.cw), y + slack(self.ch));
         }
 
-        let text_x = row.x + self.cw + 2.0;
+        let icon_x = row.x + self.cw + 2.0;
+        self.glyph(
+            icon_x,
+            y,
+            self.glyphs.app(item.app),
+            app_color(item.app),
+            bg,
+        );
+        let text_x = icon_x + self.cw + 2.0;
         let right = row.x + row.w - INSET;
         let close = geo.close(row);
         let shows_close = geo.closable && (item.active || hovered);
@@ -212,18 +266,35 @@ impl Canvas<'_> {
         }
     }
 
-    fn square(&mut self, square: Rect, item: &Item, hovered: bool) {
+    fn mini(&mut self, row: Rect, item: &Item, hovered: bool) {
         let bg = row_background(item, hovered);
-        self.fill(square, bg);
+        self.fill(row, bg);
         if item.active {
-            self.fill(Rect::new(square.x, square.y, RAIL_BAR, square.h), ACCENT);
+            self.fill(Rect::new(row.x, row.y, RAIL_BAR, row.h), ACCENT);
         }
-        let fg = if item.active { TITLE_ACTIVE } else { TITLE };
-        let shown = initials(item.title, self.cols(square.w));
-        self.centred(square, &shown, fg, bg);
+        let y = row.y + ((row.h - self.ch) / 2.0).max(0.0);
+        let icon_x = row.x + INSET + 2.0;
+        self.glyph(
+            icon_x,
+            y,
+            self.glyphs.app(item.app),
+            app_color(item.app),
+            bg,
+        );
         if !item.active && item.activity {
-            self.dot(square.x + square.w - DOT as f32 - 3.0, square.y + 3.0);
+            self.dot(row.x + row.w - DOT as f32 - 3.0, row.y + 3.0);
         }
+        let text_x = icon_x + self.cw + 2.0;
+        let width = row.x + row.w - INSET - text_x;
+        let fg = if item.active { TITLE_ACTIVE } else { TITLE };
+        let source = if item.path.is_empty() {
+            item.title
+        } else {
+            item.path
+        };
+        let cols = self.cols(width);
+        let shown = tail(source, cols, self.glyphs.ellipsis);
+        self.text(text_x, y, width, &shown, fg, bg);
     }
 
     fn button(&mut self, r: Rect, label: &str, keys: &str, fg: u32, hovered: bool) {
@@ -278,7 +349,7 @@ pub fn draw(
             continue;
         };
         if geo.collapsed {
-            c.square(row, item, hover == Hit::Row(tab));
+            c.mini(row, item, hover == Hit::Row(tab));
         } else {
             c.row(geo, row, item, hover, tab);
         }
@@ -286,17 +357,12 @@ pub fn draw(
 
     let on_new_tab = hover == Hit::NewTab;
     let on_toggle = hover == Hit::Toggle;
+    let label = format!("+ {NEW_TAB}");
+    c.button(geo.new_tab, &label, NEW_TAB_KEYS, BUTTON_TEXT, on_new_tab);
     if geo.collapsed {
-        let bg = if on_new_tab { ROW_HOVER } else { BACKGROUND };
-        c.fill(geo.new_tab, bg);
-        c.centred(geo.new_tab, "+", BUTTON_TEXT, bg);
-        let bg = if on_toggle { ROW_HOVER } else { BACKGROUND };
-        c.fill(geo.toggle, bg);
-        let mut one = [0u8; 4];
-        c.centred(geo.toggle, glyphs.expand.encode_utf8(&mut one), MUTED, bg);
+        let label = format!("{} {EXPAND}", glyphs.expand);
+        c.button(geo.toggle, &label, COLLAPSE_KEYS, MUTED, on_toggle);
     } else {
-        let label = format!("+ {NEW_TAB}");
-        c.button(geo.new_tab, &label, NEW_TAB_KEYS, BUTTON_TEXT, on_new_tab);
         let label = format!("{} {COLLAPSE}", glyphs.collapse);
         c.button(geo.toggle, &label, COLLAPSE_KEYS, MUTED, on_toggle);
     }
@@ -349,7 +415,7 @@ mod tests {
         }
 
         fn title_line(&self, row: Rect) -> Rect {
-            let x = row.x + self.cell.0 + 2.0;
+            let x = row.x + 2.0 * self.cell.0 + 4.0;
             Rect::new(x, row.y + INSET, row.x + row.w - x, self.cell.1)
         }
 
@@ -433,6 +499,7 @@ mod tests {
             active,
             activity,
             cursor: None,
+            app: App::Shell,
         }
     }
 
@@ -493,6 +560,27 @@ mod tests {
             (ascii.ellipsis, ascii.collapse, ascii.expand),
             ('.', '<', '>')
         );
+        assert_eq!(
+            (
+                all.claude,
+                all.antigravity,
+                all.opencode,
+                all.codex,
+                all.gemini
+            ),
+            ('✳', '▲', '◆', '⬡', '✦')
+        );
+        assert_eq!(
+            (
+                ascii.claude,
+                ascii.antigravity,
+                ascii.opencode,
+                ascii.codex,
+                ascii.gemini
+            ),
+            ('*', '^', 'O', '@', '+')
+        );
+        assert_eq!((all.cursor, all.shell), ('C', '>'));
     }
 
     #[test]
@@ -635,6 +723,7 @@ mod tests {
                 active: false,
                 activity: false,
                 cursor: None,
+                app: App::Shell,
             },
             item("HH", true, false),
         ];
@@ -829,14 +918,19 @@ mod tests {
     }
 
     #[test]
-    fn a_rail_square_shows_two_characters_and_marks_the_active_tab_with_a_bar() {
-        assert_eq!(initials("foot-terminal", 3), "fo");
-        assert_eq!(initials("foot-terminal", 1), "f");
-        assert_eq!(initials("x", 3), "x");
-        assert_eq!(initials("ñandú", 2), "ña");
+    fn a_collapsed_row_shows_the_app_icon_and_the_tail_of_the_path() {
+        assert_eq!(tail("foot-terminal", 20, '…'), "foot-terminal");
+        assert_eq!(tail("foot-terminal", 5, '…'), "…inal");
+        assert_eq!(tail("ñandú-xy", 4, '…'), "…-xy");
+        assert_eq!(tail("foot-terminal", 0, '…'), "");
+        assert_eq!(tail("foot-terminal", 1, '…'), "…");
 
         let items = [
-            item("HH", true, false),
+            Item {
+                app: App::Claude,
+                path: r"~\code\foot-terminal",
+                ..item("HH", true, false)
+            },
             item("HH", false, true),
             item("HH", false, false),
         ];
@@ -846,19 +940,16 @@ mod tests {
         assert_eq!(s.at(active.x, active.y + 1.0), ACCENT);
         assert_eq!(s.at(active.x + 1.0, active.y + active.h - 1.0), ACCENT);
         assert_eq!(s.at(active.x + 2.0, active.y + 1.0), ROW_ACTIVE);
-        assert_eq!(s.at(active.x + active.w - 1.0, active.y + 1.0), ROW_ACTIVE);
-        assert!(s.count(active, |p| p == TITLE_ACTIVE) > 0, "no initials");
+        assert!(
+            s.count(active, |p| p == app_color(App::Claude)) > 0,
+            "no Claude icon"
+        );
+        assert!(s.count(active, |p| p == TITLE_ACTIVE) > 0, "no path tail");
 
         assert_eq!(s.at(noisy.x, noisy.y + 1.0), BACKGROUND, "a bar on idle");
         assert_eq!(s.count(noisy, |p| p == ACCENT), DOT * DOT - 4);
-        assert!(s.count(noisy, |p| p == TITLE) > 0, "no initials");
+        assert!(s.count(noisy, |p| p == TITLE) > 0, "no path tail");
         assert_eq!(s.count(quiet, |p| p == ACCENT), 0);
-
-        let (left, top, right, bottom) = s.margins(quiet, BACKGROUND);
-        assert!(
-            left.abs_diff(right) <= 2 && top.abs_diff(bottom) <= 4,
-            "the initials are off centre: {left} left, {right} right, {top} above, {bottom} below"
-        );
 
         let hovered = shoot(20.0, rail(), &items, Hit::Row(2));
         let quiet = hovered.geo.rows[2];
