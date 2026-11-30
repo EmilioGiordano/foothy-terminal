@@ -513,7 +513,6 @@ struct App {
     /// keeps it instead of clearing it.
     status_unread: bool,
     launch: session::Launch,
-    role: instance::Role,
 }
 
 struct Opened {
@@ -664,7 +663,6 @@ impl App {
             status: None,
             status_unread: false,
             launch: role.launch(),
-            role,
         })
     }
 
@@ -818,11 +816,11 @@ impl App {
     // A window that never opened would save its one empty tab over the session
     // the next launch should restore.
     fn save_session(&mut self) {
-        if !self.role.saves() || self.window.is_none() {
+        if self.window.is_none() {
             return;
         }
         let session = self.tabs.snapshot(&self.panes);
-        if let Err(e) = session::save(&session) {
+        if let Err(e) = session::save(self.launch, self.cfg.restore_session, &session) {
             eprintln!("foothy: could not write {}: {e}", session::FILE);
             self.note_session(session::save_note());
         }

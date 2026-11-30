@@ -25,10 +25,6 @@ impl Role {
             restore: self == Self::Primary,
         }
     }
-
-    pub fn saves(self) -> bool {
-        self == Self::Primary
-    }
 }
 
 pub struct Claim {
@@ -97,15 +93,13 @@ mod tests {
         let secondary = Role::from_already_exists(true);
         assert_eq!(primary, Role::Primary);
         assert_eq!(secondary, Role::Secondary);
-        assert!(primary.launch().restore, "the primary restores the session");
-        assert!(primary.saves());
         assert!(
-            !secondary.launch().restore,
-            "a second window must not rebuild the saved workspace"
+            primary.launch().restore,
+            "the primary restores and saves the session"
         );
         assert!(
-            !secondary.saves(),
-            "a second window must not overwrite the primary's session"
+            !secondary.launch().restore,
+            "a second window must not rebuild the saved workspace or overwrite it"
         );
     }
 

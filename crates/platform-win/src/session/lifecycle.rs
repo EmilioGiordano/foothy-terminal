@@ -47,7 +47,7 @@ pub fn open_in<P>(
     enabled: bool,
     plan: impl Fn(&Tab) -> Option<P>,
 ) -> Opened<P> {
-    if !(launch.restore && enabled) {
+    if !owns_the_file(launch, enabled) {
         return Opened::default();
     }
     let text = match read_in(dir) {
@@ -82,10 +82,28 @@ pub fn open_in<P>(
     }
 }
 
-pub fn save(session: &Session) -> std::io::Result<()> {
+pub fn save(launch: Launch, enabled: bool, session: &Session) -> std::io::Result<()> {
     let dir = config_file::dir()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "APPDATA is not set"))?;
-    save_in(&dir, session)
+    at_save_point(&dir, launch, enabled, session)
+}
+
+/// Reading and writing answer to the one gate: a build that will not read the
+/// file must not write over it either.
+fn owns_the_file(launch: Launch, enabled: bool) -> bool {
+    launch.restore && enabled
+}
+
+fn at_save_point(
+    dir: &Path,
+    launch: Launch,
+    enabled: bool,
+    session: &Session,
+) -> std::io::Result<()> {
+    if !owns_the_file(launch, enabled) {
+        return Ok(());
+    }
+    save_in(dir, session)
 }
 
 pub fn save_note() -> String {
@@ -292,6 +310,36 @@ mod tests {
             assert_eq!(files(&dir), [FILE], "the file was touched");
             assert_eq!(written(&dir.join(FILE)), was);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_build_that_will_not_restore_the_session_never_saves_over_it() {
+        let dir = scratch("no-restore");
+        let newer = br#"{"version":2,"tabs":[{"tree":{}}]}"#;
+        put(&dir, newer);
+
+        for (launch, enabled) in [
+            (Launch { restore: false }, true),
+            (RESTORE, false),
+            (Launch { restore: false }, false),
+        ] {
+            assert_eq!(open_in(&dir, launch, enabled, all), Opened::default());
+            at_save_point(&dir, launch, enabled, &three_tabs()).unwrap();
+            assert_eq!(files(&dir), [FILE], "a save point wrote a file of its own");
+            assert_eq!(
+                std::fs::read(dir.join(FILE)).unwrap(),
+                newer,
+                "a save point overwrote the file this build refuses to read"
+            );
+        }
+
+        at_save_point(&dir, RESTORE, true, &three_tabs()).unwrap();
+        assert_eq!(
+            written(&dir.join(FILE)),
+            three_tabs().to_json(),
+            "the instance that does restore must still save"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
