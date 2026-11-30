@@ -60,10 +60,13 @@ fn prompt_command(cfg: &config::Config, renderer: &Renderer) -> Option<String> {
         return None;
     }
     let glyphs = prompt::Glyphs::pick(|c| renderer.has_glyph(c));
-    Some(prompt::encoded_command(&prompt::script(
-        &glyphs,
-        Some(&config_file::chip_path()),
-    )))
+    let text = prompt::script(&glyphs, Some(&config_file::chip_path()));
+    let path = config_file::script_path();
+    if let Err(e) = config_file::save_script(&text) {
+        eprintln!("foothy: could not write {}: {e}", path.display());
+        return None;
+    }
+    Some(prompt::encoded_command(&prompt::bootstrap(&path)))
 }
 
 fn chip_values(cfg: &config::Config, renderer: &Renderer) -> Option<String> {
@@ -2233,6 +2236,7 @@ fn main() -> anyhow::Result<()> {
     let mut app = App::new(event_loop.create_proxy())?;
     let out = event_loop.run_app(&mut app);
     config_file::remove_chip();
+    config_file::remove_script();
     out?;
     Ok(())
 }

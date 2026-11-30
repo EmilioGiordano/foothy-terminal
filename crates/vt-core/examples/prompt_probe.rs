@@ -59,12 +59,8 @@ fn pump(term: &mut Terminal, pty: &mut Pty, for_ms: u64) -> Vec<u8> {
     raw
 }
 
-fn show(stage: &str, term: &mut Terminal, raw: &[u8]) {
-    println!("--- {stage} ---");
-    println!("{}", term.screen_text().trim_end());
-    let text = String::from_utf8_lossy(raw);
-    let reports: Vec<&str> = text
-        .match_indices("\x1b]7;")
+fn on_the_wire<'a>(text: &'a str, introducer: &str) -> Vec<&'a str> {
+    text.match_indices(introducer)
         .map(|(at, _)| {
             let rest = &text[at..];
             let end = rest[1..]
@@ -77,12 +73,26 @@ fn show(stage: &str, term: &mut Terminal, raw: &[u8]) {
             };
             &rest[..end]
         })
-        .collect();
-    println!("osc 7 on the wire: {}", reports.len());
-    for report in reports {
-        println!("  {}", report.escape_default());
+        .collect()
+}
+
+fn show(stage: &str, term: &mut Terminal, raw: &[u8]) {
+    println!("--- {stage} ---");
+    println!("{}", term.screen_text().trim_end());
+    let text = String::from_utf8_lossy(raw);
+    for (name, introducer) in [("osc 7", "\x1b]7;"), ("osc 133", "\x1b]133;")] {
+        let found = on_the_wire(&text, introducer);
+        println!("{name} on the wire: {}", found.len());
+        for sequence in found {
+            println!("  {}", sequence.escape_default());
+        }
     }
     println!("take_cwd: {:?}", term.take_cwd());
+    println!(
+        "command_state: {:?}, last_exit: {:?}",
+        term.command_state(),
+        term.last_exit()
+    );
 }
 
 fn main() -> anyhow::Result<()> {
@@ -118,6 +128,24 @@ fn main() -> anyhow::Result<()> {
     pty.write(b"cd HKCU:\\Software\r")?;
     let raw = pump(&mut term, &mut pty, 1200);
     show("after cd into the registry", &mut term, &raw);
+
+    pty.write(b"cmd /c exit 3\r")?;
+    let raw = pump(&mut term, &mut pty, 1200);
+    show("after a native command that failed", &mut term, &raw);
+
+    pty.write(b"Get-Item no-such-item\r")?;
+    let raw = pump(&mut term, &mut pty, 1200);
+    show("after a cmdlet that failed", &mut term, &raw);
+
+    pty.write(b"\r")?;
+    let raw = pump(&mut term, &mut pty, 800);
+    show("after an empty line", &mut term, &raw);
+
+    pty.write(b"ping -n 4 127.0.0.1\r")?;
+    let raw = pump(&mut term, &mut pty, 1200);
+    show("while a command runs", &mut term, &raw);
+    let raw = pump(&mut term, &mut pty, 3500);
+    show("once it is done", &mut term, &raw);
 
     pty.write(b"exit\r")?;
     pump(&mut term, &mut pty, 600);
