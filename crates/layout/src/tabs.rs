@@ -320,6 +320,101 @@ impl Geometry {
         }
         Hit::Blank
     }
+
+    /// A gap, not a position: gap `n` is the one above tab `n`.
+    pub fn drop_slot(&self, y: f32) -> Option<usize> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let above = self.rows.iter().filter(|r| y >= r.y + r.h / 2.0).count();
+        Some(self.first + above)
+    }
+
+    pub fn slot_line(&self, slot: usize) -> Option<Rect> {
+        let gap = slot.checked_sub(self.first)?;
+        let (top, last) = (self.rows.first()?, self.rows.last()?);
+        let middle = match self.rows.get(gap) {
+            Some(row) => row.y - ROW_GAP / 2.0,
+            None if gap == self.rows.len() => last.bottom() + ROW_GAP / 2.0,
+            None => return None,
+        };
+        Some(Rect::new(top.x, middle - DROP_LINE / 2.0, top.w, DROP_LINE))
+    }
+
+    pub fn landing(&self, from: usize, y: f32) -> Option<(usize, Rect)> {
+        let slot = self.drop_slot(y)?;
+        Some((drop_index(from, slot)?, self.slot_line(slot)?))
+    }
+
+    pub fn floating(&self, top: f32) -> Option<Rect> {
+        let (first, last) = (self.rows.first()?, self.rows.last()?);
+        let y = top.clamp(first.y, last.y).round();
+        Some(Rect::new(first.x, y, first.w, first.h))
+    }
+
+    pub fn edge_scroll(&self, top: f32, tabs: usize) -> Option<usize> {
+        let (first, last) = (self.rows.first()?, self.rows.last()?);
+        if top < first.y {
+            self.first.checked_sub(1)
+        } else if top > last.y && self.first + self.rows.len() < tabs {
+            Some(self.first + 1)
+        } else {
+            None
+        }
+    }
+}
+
+pub const DROP_LINE: f32 = 2.0;
+pub const DRAG_THRESHOLD: f32 = 4.0;
+
+/// `slot` is a gap as `Geometry::drop_slot` counts them. The two gaps around
+/// the tab itself leave it where it is.
+pub fn drop_index(from: usize, slot: usize) -> Option<usize> {
+    if slot < from {
+        Some(slot)
+    } else if slot > from + 1 {
+        Some(slot - 1)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drag {
+    tab: TabId,
+    press: (f32, f32),
+    grab: f32,
+    moving: bool,
+}
+
+impl Drag {
+    pub fn new(tab: TabId, press: (f32, f32), row: Rect) -> Self {
+        Self {
+            tab,
+            press,
+            grab: press.1 - row.y,
+            moving: false,
+        }
+    }
+
+    pub fn tab(&self) -> TabId {
+        self.tab
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.moving
+    }
+
+    /// Latches: a row pulled back to where it was pressed is still dragged.
+    pub fn pointer(&mut self, x: f32, y: f32) -> bool {
+        let far = |a: f32, b: f32| (a - b).abs() >= DRAG_THRESHOLD;
+        self.moving |= far(x, self.press.0) || far(y, self.press.1);
+        self.moving
+    }
+
+    pub fn top(&self, y: f32) -> f32 {
+        y - self.grab
+    }
 }
 
 #[cfg(test)]
@@ -742,6 +837,287 @@ mod tests {
         assert!(g.rows.is_empty());
         assert_eq!(g.first, 0);
         assert_eq!(g.row(2), None);
+    }
+
+    const SHORT: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 800.0,
+        h: 300.0,
+    };
+
+    fn overflowing(active: usize) -> Geometry {
+        let g = geometry(SHORT, Sidebar::default(), 10, active, METRICS);
+        assert_eq!(g.rows.len(), 4, "the fixture must show four rows of ten");
+        g
+    }
+
+    #[test]
+    fn the_pointer_picks_the_gap_its_half_of_the_row_faces() {
+        for sidebar in [Sidebar::default(), rail()] {
+            let g = geometry(WINDOW, sidebar, 3, 0, METRICS);
+            for (i, row) in g.rows.iter().enumerate() {
+                let centre = row.y + row.h / 2.0;
+                assert_eq!(g.drop_slot(row.y), Some(i), "top of row {i}");
+                assert_eq!(g.drop_slot(centre - 0.5), Some(i), "upper half of {i}");
+                assert_eq!(g.drop_slot(centre), Some(i + 1), "lower half of {i}");
+                assert_eq!(g.drop_slot(row.bottom() - 0.5), Some(i + 1), "end of {i}");
+                assert_eq!(g.drop_slot(row.bottom() + 1.0), Some(i + 1), "under {i}");
+            }
+            assert_eq!(g.drop_slot(2.0), Some(0), "the top padding");
+            assert_eq!(g.drop_slot(-400.0), Some(0), "above the window");
+            assert_eq!(g.drop_slot(g.new_tab.y + 3.0), Some(3), "over the buttons");
+            assert_eq!(g.drop_slot(9000.0), Some(3), "below the window");
+        }
+    }
+
+    #[test]
+    fn past_the_fold_a_gap_is_numbered_by_the_tab_under_it() {
+        let end = overflowing(9);
+        assert_eq!(end.first, 6);
+        assert_eq!(end.drop_slot(-50.0), Some(6));
+        assert_eq!(end.drop_slot(end.rows[0].y + 1.0), Some(6));
+        assert_eq!(end.drop_slot(end.rows[1].y + 1.0), Some(7));
+        assert_eq!(end.drop_slot(end.rows[3].bottom() - 1.0), Some(10));
+        assert_eq!(end.drop_slot(9000.0), Some(10));
+
+        let middle = overflowing(5);
+        assert_eq!(middle.first, 2);
+        assert_eq!(middle.drop_slot(-50.0), Some(2));
+        assert_eq!(
+            middle.drop_slot(9000.0),
+            Some(6),
+            "not the end of the strip"
+        );
+
+        let none = geometry(Rect::new(0.0, 0.0, 800.0, 60.0), rail(), 3, 2, METRICS);
+        assert!(none.rows.is_empty());
+        assert_eq!(none.drop_slot(30.0), None);
+        assert_eq!(none.slot_line(0), None);
+        assert_eq!(none.landing(2, 30.0), None);
+        assert_eq!(none.floating(30.0), None);
+        assert_eq!(none.edge_scroll(-30.0, 3), None);
+    }
+
+    #[test]
+    fn a_gap_next_to_the_tab_itself_moves_nothing() {
+        assert_eq!(drop_index(2, 0), Some(0));
+        assert_eq!(drop_index(2, 1), Some(1));
+        assert_eq!(drop_index(2, 2), None, "the gap above it");
+        assert_eq!(drop_index(2, 3), None, "the gap below it");
+        assert_eq!(drop_index(2, 4), Some(3));
+        assert_eq!(drop_index(2, 5), Some(4));
+        assert_eq!(drop_index(0, 0), None);
+        assert_eq!(drop_index(0, 1), None);
+        assert_eq!(drop_index(0, 2), Some(1));
+        assert_eq!(drop_index(4, 5), None);
+        assert_eq!(drop_index(4, 4), None);
+        assert_eq!(drop_index(4, 3), Some(3));
+    }
+
+    #[test]
+    fn the_line_is_two_pixels_in_the_gap_between_two_rows() {
+        assert_eq!(DROP_LINE, 2.0);
+        for sidebar in [Sidebar::default(), rail()] {
+            let g = geometry(WINDOW, sidebar, 3, 0, METRICS);
+            for slot in 0..=3 {
+                let line = g.slot_line(slot).unwrap();
+                assert_eq!(line.h, 2.0, "slot {slot}");
+                assert_eq!((line.x, line.w), (g.rows[0].x, g.rows[0].w), "slot {slot}");
+                if slot > 0 {
+                    assert_eq!(line.y, g.rows[slot - 1].bottom(), "under row {slot}");
+                }
+                if slot < 3 {
+                    assert_eq!(line.bottom(), g.rows[slot].y, "above row {slot}");
+                }
+                assert_eq!(g.hit(line.x + 1.0, line.y), Hit::Blank, "slot {slot}");
+                assert_eq!(g.hit(line.x + 1.0, line.y + 1.0), Hit::Blank, "slot {slot}");
+            }
+            assert!(g.slot_line(0).unwrap().y >= g.sidebar.y);
+            assert_eq!(g.slot_line(4), None, "no such gap");
+        }
+
+        let g = overflowing(5);
+        assert_eq!(g.slot_line(1), None, "above the fold");
+        assert_eq!(g.slot_line(2).unwrap().bottom(), g.rows[0].y);
+        assert_eq!(g.slot_line(5).unwrap().bottom(), g.rows[3].y);
+        let under = g.slot_line(6).unwrap();
+        assert_eq!(under.y, g.rows[3].bottom());
+        assert!(under.bottom() <= g.new_tab.y, "the line ran into New tab");
+        assert_eq!(g.slot_line(7), None, "below the fold");
+    }
+
+    #[test]
+    fn a_drop_lands_on_the_index_the_line_points_at() {
+        let g = geometry(WINDOW, Sidebar::default(), 3, 0, METRICS);
+        let centre = |i: usize| g.rows[i].y + g.rows[i].h / 2.0;
+
+        assert_eq!(g.landing(0, centre(0) + 5.0), None, "its own row");
+        assert_eq!(g.landing(0, centre(1) - 1.0), None, "the gap under it");
+        assert_eq!(g.landing(0, centre(1)), Some((1, g.slot_line(2).unwrap())));
+        assert_eq!(g.landing(0, 9000.0), Some((2, g.slot_line(3).unwrap())));
+        assert_eq!(g.landing(2, -40.0), Some((0, g.slot_line(0).unwrap())));
+        assert_eq!(
+            g.landing(2, centre(1) - 1.0),
+            Some((1, g.slot_line(1).unwrap()))
+        );
+        assert_eq!(g.landing(2, centre(1)), None, "the gap above it");
+        assert_eq!(g.landing(1, centre(0) + 4.0), None);
+        assert_eq!(g.landing(1, centre(2) - 4.0), None);
+    }
+
+    #[test]
+    fn after_the_drop_the_tab_sits_between_the_rows_the_line_was_between() {
+        for active in [0, 5, 9] {
+            let g = overflowing(active);
+            let shown = |at: &dyn Fn(Rect) -> bool| {
+                (0..g.rows.len())
+                    .find(|i| at(g.rows[*i]))
+                    .map(|i| (g.first + i) as TabId)
+            };
+            let mut moved = 0;
+            for from in 0..10 {
+                for y in -20..320 {
+                    let Some((index, line)) = g.landing(from, y as f32) else {
+                        continue;
+                    };
+                    let above = shown(&|r| r.bottom() == line.y);
+                    let below = shown(&|r| r.y == line.bottom());
+                    assert!(above.is_some() || below.is_some(), "a line next to no row");
+
+                    let mut s = strip_of(10);
+                    assert!(
+                        s.move_to(from as TabId, index),
+                        "{from} at y {y} did not move"
+                    );
+                    assert_eq!(s.index_of(from as TabId), Some(index));
+                    let neighbour = |at: Option<usize>| at.and_then(|i| s.tabs().get(i).copied());
+                    if let Some(above) = above {
+                        assert_eq!(
+                            neighbour(index.checked_sub(1)),
+                            Some(above),
+                            "{from} at y {y}, window from {}",
+                            g.first
+                        );
+                    }
+                    if let Some(below) = below {
+                        assert_eq!(
+                            neighbour(Some(index + 1)),
+                            Some(below),
+                            "{from} at y {y}, window from {}",
+                            g.first
+                        );
+                    }
+                    moved += 1;
+                }
+            }
+            assert!(moved > 1000, "the sweep must find drops: {moved}");
+        }
+    }
+
+    #[test]
+    fn the_dragged_row_follows_the_pointer_but_stays_in_the_list() {
+        for sidebar in [Sidebar::default(), rail()] {
+            let g = geometry(WINDOW, sidebar, 3, 0, METRICS);
+            let (first, last) = (g.rows[0], g.rows[2]);
+            let free = g.floating(first.y + 30.4).unwrap();
+            assert_eq!(free, Rect::new(first.x, first.y + 30.0, first.w, first.h));
+            assert_eq!(g.floating(first.y - 0.6), Some(first));
+            assert_eq!(g.floating(-300.0), Some(first), "above the list");
+            assert_eq!(g.floating(last.y + 0.6), Some(last));
+            assert_eq!(g.floating(9000.0), Some(last), "below the list");
+        }
+    }
+
+    #[test]
+    fn pushing_the_dragged_row_past_an_end_scrolls_one_tab_that_way() {
+        let g = overflowing(5);
+        let (top, bottom) = (g.rows[0].y, g.rows[3].y);
+        assert_eq!(g.first, 2);
+        assert_eq!(g.edge_scroll(top - 1.0, 10), Some(1));
+        assert_eq!(g.edge_scroll(top, 10), None, "resting on the first row");
+        assert_eq!(g.edge_scroll((top + bottom) / 2.0, 10), None);
+        assert_eq!(g.edge_scroll(bottom, 10), None, "resting on the last row");
+        assert_eq!(g.edge_scroll(bottom + 1.0, 10), Some(3));
+
+        let start = overflowing(0);
+        assert_eq!(start.edge_scroll(-90.0, 10), None, "nothing above tab 0");
+        assert_eq!(start.edge_scroll(9000.0, 10), Some(1));
+        let end = overflowing(9);
+        assert_eq!(
+            end.edge_scroll(9000.0, 10),
+            None,
+            "nothing below the last tab"
+        );
+        assert_eq!(end.edge_scroll(-90.0, 10), Some(5));
+
+        let mut walk = overflowing(9);
+        let mut steps = 0;
+        while let Some(first) = walk.edge_scroll(-90.0, 10) {
+            walk.first = first;
+            steps += 1;
+        }
+        assert_eq!((walk.first, steps), (0, 6));
+        while let Some(first) = walk.edge_scroll(9000.0, 10) {
+            walk.first = first;
+            steps += 1;
+        }
+        assert_eq!((walk.first, steps), (6, 12), "the last row is the last tab");
+
+        let fits = geometry(WINDOW, Sidebar::default(), 3, 0, METRICS);
+        assert_eq!(fits.edge_scroll(-90.0, 3), None);
+        assert_eq!(fits.edge_scroll(9000.0, 3), None);
+    }
+
+    #[test]
+    fn a_press_turns_into_a_drag_four_pixels_away_and_not_before() {
+        assert_eq!(DRAG_THRESHOLD, 4.0);
+        let row = Rect::new(6.0, 56.0, 203.0, 46.0);
+        let press = (50.0, 70.0);
+
+        let mut click = Drag::new(7, press, row);
+        assert_eq!(click.tab(), 7);
+        assert!(!click.is_moving(), "a press alone is not a drag");
+        assert!(!click.pointer(50.0, 70.0), "a move that goes nowhere");
+        for (x, y) in [
+            (53.9, 70.0),
+            (46.1, 70.0),
+            (50.0, 73.9),
+            (50.0, 66.1),
+            (53.9, 66.1),
+        ] {
+            assert!(!click.pointer(x, y), "{x},{y} is within the threshold");
+        }
+        assert!(!click.is_moving(), "a shaky click must stay a click");
+
+        for (x, y) in [(54.0, 70.0), (46.0, 70.0), (50.0, 74.0), (50.0, 66.0)] {
+            let mut drag = Drag::new(7, press, row);
+            assert!(drag.pointer(x, y), "{x},{y} is past the threshold");
+            assert!(drag.is_moving());
+        }
+    }
+
+    #[test]
+    fn a_drag_pulled_back_to_where_it_began_is_still_a_drag() {
+        let mut drag = Drag::new(3, (50.0, 70.0), Rect::new(6.0, 56.0, 203.0, 46.0));
+        assert!(drag.pointer(50.0, 90.0));
+        assert!(drag.pointer(50.0, 70.0), "back on the press point");
+        assert!(drag.is_moving());
+    }
+
+    #[test]
+    fn the_dragged_row_keeps_the_point_it_was_grabbed_by_under_the_pointer() {
+        let row = Rect::new(6.0, 56.0, 203.0, 46.0);
+        let drag = Drag::new(3, (50.0, 70.0), row);
+        assert_eq!(
+            drag.top(70.0),
+            56.0,
+            "where it was pressed, it has not moved"
+        );
+        assert_eq!(drag.top(100.0), 86.0);
+        assert_eq!(drag.top(10.0), -4.0);
+        let by_its_top = Drag::new(3, (50.0, 56.0), row);
+        assert_eq!(by_its_top.top(100.0), 100.0);
     }
 
     #[test]
