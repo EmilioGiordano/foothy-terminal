@@ -12,23 +12,8 @@ use config::{
     chip_aliases, chip_colors, parse_theme,
 };
 
-fn luminance(color: u32) -> f64 {
-    let channel = |shift: u32| {
-        let v = ((color >> shift) & 0xff) as f64 / 255.0;
-        if v <= 0.03928 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-}
-
-fn contrast(a: u32, b: u32) -> f64 {
-    let (a, b) = (luminance(a), luminance(b));
-    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
-    (hi + 0.05) / (lo + 0.05)
-}
+mod common;
+use common::contrast;
 
 /// What the terminal actually paints: `Pill::Reverse` is the foreground, and an
 /// unnamed ink is the background under the reverse and the foreground over a
@@ -204,10 +189,4 @@ fn the_alias_table_resolves_to_what_the_chip_used_to_print() {
             );
         }
     }
-}
-
-#[test]
-fn contrast_matches_the_wcag_extremes() {
-    assert!((contrast(0x00ff_ffff, 0x0000_0000) - 21.0).abs() < 0.01);
-    assert!((contrast(0x0012_3456, 0x0012_3456) - 1.0).abs() < 1e-9);
 }

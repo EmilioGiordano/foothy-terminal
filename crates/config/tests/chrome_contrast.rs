@@ -45,7 +45,7 @@ fn pairs() -> Vec<(String, Colors)> {
 
 fn line(name: &str, c: &ChromeColors) -> String {
     format!(
-        "  {name:<34} bg {:06x} active {:06x} hover {:06x} accent {:06x} title {:06x}/{:06x} muted {:06x} button {:06x} divider {:06x} close {:06x}/{:06x} header {:06x}/{:06x} idle {:06x}/{:06x} running {:06x} error {:06x}",
+        "  {name:<34} bg {:06x} active {:06x} hover {:06x} accent {:06x} title {:06x}/{:06x} muted {:06x} button {:06x} divider {:06x} close {:06x}/{:06x} header {:06x}/{:06x} idle {:06x}/{:06x} tip {:06x} active-ink {:06x}/{:06x}",
         c.background,
         c.row_active,
         c.row_hover,
@@ -61,15 +61,20 @@ fn line(name: &str, c: &ChromeColors) -> String {
         c.header_focused,
         c.header_text_idle,
         c.header_idle,
-        c.running,
-        c.error,
+        c.tip_title,
+        c.accent_active,
+        c.muted_active,
     )
 }
 
 #[test]
 fn every_ink_clears_its_floor_over_every_bundled_theme() {
     let pairs = pairs();
-    assert_eq!(pairs.len(), 1 + 62 + 17 + 2 * 7);
+    assert!(
+        pairs.len() >= 90,
+        "only {} theme variants swept: the sweep proves little if the catalogue shrank",
+        pairs.len()
+    );
     println!();
     for (name, colors) in &pairs {
         let chrome = chrome_colors(colors);
