@@ -55,13 +55,21 @@ const CLOSE_GLYPHS: [char; 4] = ['×', '╳', '⨯', 'x'];
 const FOCUS_GLYPHS: [char; 3] = ['▍', '▌', '|'];
 
 fn prompt_command(cfg: &config::Config, renderer: &Renderer) -> Option<String> {
+    prompt_command_in(cfg, |c| renderer.has_glyph(c), &config_file::scratch_dir())
+}
+
+fn prompt_command_in(
+    cfg: &config::Config,
+    has_glyph: impl Fn(char) -> bool,
+    dir: &std::path::Path,
+) -> Option<String> {
     if !cfg.prompt {
         return None;
     }
-    let glyphs = prompt::Glyphs::pick(|c| renderer.has_glyph(c));
-    let text = prompt::script(&glyphs, Some(&config_file::chip_path()));
-    let path = config_file::script_path();
-    if let Err(e) = config_file::save_script(&text) {
+    let glyphs = prompt::Glyphs::pick(has_glyph);
+    let text = prompt::script(&glyphs, Some(&dir.join(config_file::chip_file())));
+    let path = dir.join(config_file::script_file());
+    if let Err(e) = config_file::save_script_in(dir, &text) {
         eprintln!("foothy: could not write {}: {e}", path.display());
         return None;
     }
@@ -2805,5 +2813,56 @@ mod tests {
             Some(Direction::Down)
         );
         assert_eq!(arrow_direction(&WKey::Named(NamedKey::Enter)), None);
+    }
+    #[test]
+    fn the_prompt_writes_the_script_the_command_line_points_at() {
+        let dir = std::env::temp_dir().join(format!("foothy-test-wiring-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = config::Config {
+            prompt: true,
+            ..Default::default()
+        };
+
+        let arg = prompt_command_in(&cfg, |_| false, &dir).expect("a prompt command");
+        let path = dir.join(config_file::script_file());
+        assert_eq!(
+            arg,
+            prompt::encoded_command(&prompt::bootstrap(&path)),
+            "the command line must carry the bootstrap for the file just written"
+        );
+        let text = std::fs::read_to_string(&path).expect("the script the bootstrap names");
+        assert!(
+            text.contains("__footReadLine"),
+            "the file the bootstrap names must hold the prompt script"
+        );
+        assert!(
+            text.contains(&dir.join(config_file::chip_file()).display().to_string()),
+            "the script must read its colours from the same scratch directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_prompt_the_app_cannot_write_leaves_the_shell_its_own() {
+        let file = std::env::temp_dir().join(format!("foothy-test-no-dir-{}", std::process::id()));
+        std::fs::write(&file, "not a directory").expect("no file");
+        let on = config::Config {
+            prompt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            prompt_command_in(&on, |_| false, &file.join("scratch")),
+            None,
+            "a scratch directory that cannot be created must not reach -EncodedCommand"
+        );
+        let _ = std::fs::remove_file(&file);
+
+        let off = config::Config {
+            prompt: false,
+            ..Default::default()
+        };
+        let unused = std::env::temp_dir().join("foothy-test-prompt-off");
+        assert_eq!(prompt_command_in(&off, |_| false, &unused), None);
+        assert!(!unused.exists(), "prompt=off must not write a script");
     }
 }
