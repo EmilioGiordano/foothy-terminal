@@ -151,6 +151,16 @@ pub fn close_message(title: &str) -> String {
     format!("\"{title}\" still has a command running. Closing the tab ends it.\n\nClose it anyway?")
 }
 
+pub fn close_window_message(panes: usize, tabs: usize) -> String {
+    let running = match (panes, tabs) {
+        (1, _) => "1 pane is still running a command".to_string(),
+        (panes, 1) => format!("{panes} panes are still running commands"),
+        (panes, tabs) => format!("{panes} panes in {tabs} tabs are still running commands"),
+    };
+    let ends = if panes == 1 { "it" } else { "them" };
+    format!("{running}. Closing the window ends {ends}.\n\nClose anyway?")
+}
+
 pub struct Pumped {
     pub visible: bool,
     pub flagged: bool,
@@ -1557,6 +1567,27 @@ mod tests {
         assert_eq!(
             close_message("foothy"),
             "\"foothy\" still has a command running. Closing the tab ends it.\n\nClose it anyway?"
+        );
+    }
+
+    #[test]
+    fn the_window_question_counts_what_closing_would_end() {
+        assert_eq!(
+            close_window_message(1, 1),
+            "1 pane is still running a command. Closing the window ends it.\n\nClose anyway?"
+        );
+        assert_eq!(
+            close_window_message(3, 1),
+            "3 panes are still running commands. Closing the window ends them.\n\nClose anyway?"
+        );
+        assert_eq!(
+            close_window_message(4, 2),
+            "4 panes in 2 tabs are still running commands. Closing the window ends them.\n\nClose anyway?"
+        );
+        assert_eq!(
+            close_window_message(1, 3),
+            "1 pane is still running a command. Closing the window ends it.\n\nClose anyway?",
+            "one pane names no tab count, whatever the tab it sits in"
         );
     }
 

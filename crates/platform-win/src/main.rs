@@ -1110,6 +1110,33 @@ impl App {
         }
     }
 
+    /// `(panes, tabs)` with a command running, by the same rule `close_tab`
+    /// uses: a live shell with a child of its own.
+    fn running(&self) -> (usize, usize) {
+        let per_tab: Vec<Vec<u32>> = (0..self.tabs.len())
+            .filter_map(|index| self.tabs.id_at(index))
+            .map(|id| self.tabs.shell_pids(&self.panes, id))
+            .collect();
+        let shells: Vec<u32> = per_tab.concat();
+        let busy = process::busy_among(&shells);
+        let tabs = per_tab
+            .iter()
+            .filter(|shells| shells.iter().any(|pid| busy.contains(pid)))
+            .count();
+        (busy.len(), tabs)
+    }
+
+    fn close_window(&mut self, event_loop: &ActiveEventLoop) {
+        let (panes, tabs) = self.running();
+        if panes > 0 {
+            let question = tabs::close_window_message(panes, tabs);
+            if !chrome::confirm(self.hwnd as _, "Close window", &question) {
+                return;
+            }
+        }
+        event_loop.exit();
+    }
+
     fn close_tab(&mut self, id: TabId, event_loop: &ActiveEventLoop) {
         let shells = self.tabs.shell_pids(&self.panes, id);
         if !process::children_of(&shells).is_empty() {
@@ -1956,7 +1983,7 @@ impl ApplicationHandler for App {
             return;
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.close_window(event_loop),
 
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
