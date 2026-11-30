@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 mod chip;
 mod ini;
 mod theme;
@@ -140,13 +142,17 @@ pub struct Partial {
     pub settings: Settings,
     pub dark: PartialColors,
     pub light: PartialColors,
+    pub tab_icons: BTreeMap<String, String>,
 }
 
 pub fn merge(base: Partial, over: Partial) -> Partial {
+    let mut tab_icons = base.tab_icons;
+    tab_icons.extend(over.tab_icons);
     Partial {
         settings: Settings::merge(base.settings, over.settings),
         dark: PartialColors::merge(base.dark, over.dark),
         light: PartialColors::merge(base.light, over.light),
+        tab_icons,
     }
 }
 
@@ -168,6 +174,8 @@ fn from_theme(theme: Partial) -> Partial {
         },
         dark: theme.dark,
         light: theme.light,
+        // Theme text is copied from the internet: it may not name a file.
+        tab_icons: BTreeMap::new(),
     }
 }
 
@@ -180,6 +188,7 @@ pub fn into_variant(variant: Variant, colors: PartialColors, settings: Settings)
         settings,
         dark,
         light,
+        tab_icons: BTreeMap::new(),
     }
 }
 
@@ -215,6 +224,8 @@ pub struct Config {
     pub working_directory: Option<String>,
     pub variant: Variant,
     pub colors: Colors,
+    /// Command name to logo file, from the `[tab-icons]` section.
+    pub tab_icons: BTreeMap<String, String>,
 }
 
 pub const DEFAULT_FOREGROUND: u32 = 0x00ff_ffff;
@@ -275,6 +286,7 @@ impl Default for Config {
                 cursor: None,
                 selection: None,
             },
+            tab_icons: BTreeMap::new(),
         }
     }
 }
@@ -334,6 +346,7 @@ impl Partial {
                     _ => None,
                 },
             },
+            tab_icons: self.tab_icons.clone(),
         }
     }
 }
