@@ -101,3 +101,13 @@ fn the_working_directory_merges_and_resolves_like_any_other_setting() {
     );
     assert_eq!(p("pad=1\n").resolve(Variant::Dark).working_directory, None);
 }
+
+#[test]
+fn tab_icons_merge_one_command_at_a_time() {
+    let base = p("[tab-icons]\ncodex=a.png\ncargo=b.png\n");
+    let over = p("[tab-icons]\ncargo=c.png\nclaude=d.png\n");
+    let m = merge(base, over);
+    assert_eq!(m.tab_icons.get("codex").map(String::as_str), Some("a.png"));
+    assert_eq!(m.tab_icons.get("cargo").map(String::as_str), Some("c.png"));
+    assert_eq!(m.tab_icons.get("claude").map(String::as_str), Some("d.png"));
+}

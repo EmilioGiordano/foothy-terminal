@@ -5,6 +5,7 @@
 mod chrome;
 mod clipboard;
 mod config_file;
+mod logo;
 mod overlay;
 mod palette;
 mod panes;
@@ -450,6 +451,7 @@ struct App {
     side_hover_at: Instant,
     tip_shown: bool,
     side_glyphs: sidebar::Glyphs,
+    logos: logo::Logos,
     resizing_sidebar: bool,
     home: Option<PathBuf>,
     mods: Mods,
@@ -583,6 +585,7 @@ impl App {
             side_hover_at: Instant::now(),
             tip_shown: false,
             side_glyphs,
+            logos: logo::Logos::new(config_file::icons_dir(), cfg.tab_icons.clone()),
             resizing_sidebar: false,
             home,
             mods: Mods::default(),
@@ -1668,6 +1671,7 @@ impl App {
             &items,
             self.side_hover,
             &self.side_glyphs,
+            &mut self.logos,
         );
         if let Some(tab) = tip
             && let Some(item) = items.get(tab)
@@ -1680,6 +1684,7 @@ impl App {
                 tab,
                 item,
                 &self.side_glyphs,
+                &mut self.logos,
             );
         }
 

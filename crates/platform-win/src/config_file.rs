@@ -139,6 +139,10 @@ pub fn themes_dir() -> Option<PathBuf> {
     dir().map(|d| d.join("themes"))
 }
 
+pub fn icons_dir() -> Option<PathBuf> {
+    dir().map(|d| d.join("icons"))
+}
+
 /// A theme the user dropped in `%APPDATA%\foothy\themes`. Rejected names are
 /// left out: `load` would refuse them, so showing one promises a theme that
 /// cannot be committed.

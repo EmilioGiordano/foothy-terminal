@@ -39,6 +39,7 @@ fn rgb(r: u8, g: u8, b: u8) -> u32 {
 
 mod builtin;
 pub mod icons;
+pub mod image;
 
 /// Codepoints the renderer draws itself when the font lacks them. Callers
 /// choosing glyphs can rely on these being drawable whatever font is loaded.
