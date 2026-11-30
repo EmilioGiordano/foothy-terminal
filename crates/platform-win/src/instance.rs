@@ -56,6 +56,8 @@ pub fn claim(data_dir: Option<&Path>) -> Claim {
         (handle, GetLastError())
     };
     let role = if handle.is_null() {
+        // Fail open: a call that fails here fails for every launch, and
+        // Secondary would then stop foothy ever saving a session again.
         Role::Primary
     } else {
         Role::from_already_exists(last == ERROR_ALREADY_EXISTS)
