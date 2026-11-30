@@ -1756,10 +1756,12 @@ mod tests {
         assert_eq!(saved.tabs[1].dirs.len(), 2);
 
         session::save_in(&root, &saved).unwrap();
-        let restore = session::Launch { restore: true };
-        let loaded = session::load(restore, true, || session::read_in(&root))
+        let text = session::read_in(&root)
             .expect("a readable file")
-            .expect("a session");
+            .expect("a file");
+        let salvaged = session::Session::parse(&text).expect("a session");
+        assert_eq!(salvaged.dropped, 0);
+        let loaded = salvaged.session;
         assert_eq!(loaded, saved);
 
         let template = Panes::new(19, 10);
