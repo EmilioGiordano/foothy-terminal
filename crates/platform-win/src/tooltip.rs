@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use layout::Rect;
+use layout::icon::{self, Icon, Place};
 use layout::tabs::{Geometry, TOOLTIP_PAD};
 use render::Renderer;
 
@@ -9,24 +10,35 @@ use crate::sidebar::{self, Glyphs, Item};
 pub const DELAY: Duration = Duration::from_millis(500);
 const MAX_COLS: usize = 48;
 const ICON_COLS: usize = 2;
+/// Tabs past this one have no `Ctrl+<digit>` of their own.
+const SHORTCUTS: usize = 9;
 
 fn px(v: f32) -> usize {
     v.round().max(0.0) as usize
 }
 
-fn lines(item: &Item) -> Vec<(String, u32)> {
-    let state = if item.active {
-        "Active"
-    } else if item.activity {
-        "Unseen output"
-    } else {
-        "Background"
-    };
+/// The first token, not the command line: that is all the start mark carries.
+fn state(item: &Item) -> String {
+    if let Some(command) = item.command {
+        return format!("Running {}", icon::command_name(command));
+    }
+    match item.icon {
+        Icon::Place(Place::Repo) => "Git repository",
+        Icon::Place(Place::Home) => "Home directory",
+        _ => "No command running",
+    }
+    .to_string()
+}
+
+fn lines(item: &Item, tab: usize) -> Vec<(String, u32)> {
     let mut out = vec![(item.title.to_string(), sidebar::TITLE_ACTIVE)];
     if !item.path.is_empty() {
         out.push((item.path.to_string(), sidebar::MUTED));
     }
-    out.push((format!("{state} - {}", item.icon.label()), sidebar::TITLE));
+    out.push((state(item), sidebar::TITLE));
+    if tab < SHORTCUTS {
+        out.push((format!("Ctrl+{}", tab + 1), sidebar::MUTED));
+    }
     out
 }
 
@@ -40,7 +52,7 @@ pub fn draw(
     glyphs: &Glyphs,
 ) {
     let (cw, ch) = r.cell_size();
-    let text = lines(item);
+    let text = lines(item, tab);
     let cols = text
         .iter()
         .enumerate()
@@ -58,16 +70,13 @@ pub fn draw(
     r.outline_area(buf, win.0, win.1, area, sidebar::MUTED, 255);
 
     let (x, y) = (px(frame.x + TOOLTIP_PAD), px(frame.y + TOOLTIP_PAD));
-    let mut one = [0u8; 4];
-    r.draw_text(
+    sidebar::draw_icon(
+        r,
         buf,
-        win.0,
-        win.1,
-        x,
-        y,
-        cw,
-        glyphs.icon(item.icon).encode_utf8(&mut one),
-        sidebar::icon_color(item.icon),
+        win,
+        (x, y, ICON_COLS * cw, ch),
+        item.icon,
+        sidebar::icon_color(item.icon, item.active),
         sidebar::BACKGROUND,
     );
     for (i, (line, fg)) in text.iter().enumerate() {
@@ -91,7 +100,6 @@ pub fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apps::{App, Icon, Place};
     use layout::tabs::{Metrics, Sidebar, geometry};
 
     const SENTINEL: u32 = 0x0012_3456;
@@ -105,35 +113,50 @@ mod tests {
             activity: false,
             cursor: None,
             icon,
+            command: None,
         }
     }
 
     #[test]
-    fn a_tooltip_carries_the_title_the_whole_path_and_what_the_row_is_doing() {
-        let mut it = item("foothy", r"~\code\foot-terminal", Icon::Cli(App::Claude));
-        let text =
-            |i: &Item| -> Vec<String> { lines(i).into_iter().map(|(line, _)| line).collect() };
+    fn a_tooltip_carries_the_title_the_path_the_command_and_the_shortcut() {
+        let text = |i: &Item, tab: usize| -> Vec<String> {
+            lines(i, tab).into_iter().map(|(line, _)| line).collect()
+        };
+        let mut it = item("foothy", r"~\code\foot-terminal", Icon::Claude);
+        it.command = Some(r"C:\bin\claude.exe --resume");
         assert_eq!(
-            text(&it),
-            ["foothy", r"~\code\foot-terminal", "Background - Claude"]
+            text(&it, 2),
+            [
+                "foothy",
+                r"~\code\foot-terminal",
+                "Running claude",
+                "Ctrl+3"
+            ]
         );
-
-        it.active = true;
-        assert_eq!(text(&it)[2], "Active - Claude");
-        it.active = false;
-        it.activity = true;
-        assert_eq!(text(&it)[2], "Unseen output - Claude");
-
-        let bare = item("foothy", "", Icon::Shell(Place::Repo));
         assert_eq!(
-            text(&bare),
-            ["foothy", "Background - Git repository"],
+            text(&it, 9)[2],
+            "Running claude",
+            "the tenth tab still says what it runs"
+        );
+        assert_eq!(text(&it, 9).len(), 3, "and has no shortcut to show");
+
+        it.command = None;
+        it.icon = Icon::Place(Place::Repo);
+        assert_eq!(text(&it, 0)[2], "Git repository");
+        it.icon = Icon::Place(Place::Home);
+        assert_eq!(text(&it, 0)[2], "Home directory");
+        it.icon = Icon::Place(Place::Folder);
+        assert_eq!(text(&it, 0)[2], "No command running");
+
+        let bare = item("foothy", "", Icon::Place(Place::Repo));
+        assert_eq!(
+            text(&bare, 0),
+            ["foothy", "Git repository", "Ctrl+1"],
             "an empty path leaves no empty line"
         );
-        assert!(
-            text(&it)[2].is_ascii(),
-            "the state line is ours to keep ascii"
-        );
+        for line in text(&it, 0).iter().skip(2) {
+            assert!(line.is_ascii(), "{line:?} is ours to keep ascii");
+        }
     }
 
     struct Shot {
@@ -152,10 +175,10 @@ mod tests {
         };
         let window = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
         let geo = geometry(window, sidebar, 3, 0, metrics);
-        let glyphs = Glyphs::pick(|c| r.has_glyph(c), 'x', '|');
+        let glyphs = Glyphs::pick(|c| r.has_glyph(c), 'x');
         let mut buf = vec![SENTINEL; WIN.0 * WIN.1];
         draw(&mut r, &mut buf, WIN, &geo, tab, item, &glyphs);
-        let text = lines(item);
+        let text = lines(item, tab);
         let cols = text
             .iter()
             .enumerate()
@@ -192,7 +215,7 @@ mod tests {
 
     #[test]
     fn the_tooltip_paints_a_framed_box_and_leaves_the_rest_of_the_window_alone() {
-        let it = item("foothy", r"~\code\foot-terminal", Icon::Cli(App::Claude));
+        let it = item("foothy", r"~\code\foot-terminal", Icon::Claude);
         let s = shoot(rail(), &it, 1);
         let frame = s.frame.expect("a tooltip");
         let whole = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
@@ -210,14 +233,14 @@ mod tests {
         );
         assert!(s.count(frame, |p| p == sidebar::TITLE) > 0, "no state line");
         assert!(
-            s.count(frame, |p| p == sidebar::icon_color(it.icon)) > 0,
+            s.count(frame, |p| p == sidebar::icon_color(it.icon, it.active)) > 0,
             "no icon"
         );
     }
 
     #[test]
     fn an_expanded_sidebar_draws_no_tooltip_at_all() {
-        let it = item("foothy", r"~\code\foot-terminal", Icon::Cli(App::Claude));
+        let it = item("foothy", r"~\code\foot-terminal", Icon::Claude);
         let open = Sidebar {
             width: 380.0,
             collapsed: false,

@@ -2,7 +2,6 @@
 // eprintln diagnostics still have somewhere to go.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod apps;
 mod chrome;
 mod clipboard;
 mod config_file;
@@ -546,8 +545,7 @@ impl App {
         let close_glyph = pick(&CLOSE_GLYPHS, 'x');
         let focus_glyph = pick(&FOCUS_GLYPHS, '|');
 
-        let side_glyphs =
-            sidebar::Glyphs::pick(|c| renderer.has_glyph(c), close_glyph, focus_glyph);
+        let side_glyphs = sidebar::Glyphs::pick(|c| renderer.has_glyph(c), close_glyph);
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let start = std::env::current_dir().ok().or_else(|| home.clone());
         let tabs = Tabs::new(home.clone());
