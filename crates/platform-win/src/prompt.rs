@@ -283,6 +283,16 @@ try {
 } catch { }
 "#;
 
+// A file, not the command line: CreateProcessW takes 32767 characters and the
+// script encoded whole already spends 19815 of them. Evaluated with the
+// encoding named, not dot-sourced: 5.1 reads a BOM-less .ps1 in the ANSI
+// codepage, mangling the chip glyphs, and a script file obeys ExecutionPolicy.
+const BOOTSTRAP: &str = r#"
+try {
+  Invoke-Expression ([System.IO.File]::ReadAllText('@SCRIPT@', [System.Text.Encoding]::UTF8))
+} catch { $global:__footLoadError = $_ }
+"#;
+
 pub const KEYS: [&str; 5] = ["path-on", "path-off", "branch-on", "branch-off", "chevron"];
 
 fn fragments(g: &Glyphs) -> [String; 5] {
@@ -295,13 +305,15 @@ fn fragments(g: &Glyphs) -> [String; 5] {
     ]
 }
 
+/// A single-quoted PowerShell literal takes anything but a quote of its own.
+fn literal(path: &std::path::Path) -> String {
+    path.display().to_string().replace('\'', "''")
+}
+
 /// The PowerShell that replaces the stock `PS C:\...>` prompt.
 pub fn script(g: &Glyphs, values: Option<&std::path::Path>) -> String {
     let f = fragments(g);
-    // A single-quoted PowerShell literal takes anything but a quote of its own.
-    let path = values
-        .map(|p| p.display().to_string().replace('\'', "''"))
-        .unwrap_or_default();
+    let path = values.map(literal).unwrap_or_default();
     TEMPLATE
         .replace("@PATH_ON@", &f[0])
         .replace("@PATH_OFF@", &f[1])
@@ -310,6 +322,11 @@ pub fn script(g: &Glyphs, values: Option<&std::path::Path>) -> String {
         .replace("@CHEVRON@", &f[4])
         .replace("@ELL@", &g.ellipsis.to_string())
         .replace("@VALUES@", &path)
+}
+
+/// What `-EncodedCommand` carries: it reads the script out of `path` and runs it.
+pub fn bootstrap(path: &std::path::Path) -> String {
+    BOOTSTRAP.replace("@SCRIPT@", &literal(path))
 }
 
 pub fn values_file(g: &Glyphs) -> String {
@@ -420,13 +437,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_placeholder_is_filled_in() {
-        let s = script(&Glyphs::pick(cascadia), None);
-        // PowerShell's own @{ and @( use the same character, so only an
-        // @NAME@ in capitals counts as one of ours.
-        let left: Vec<&str> = s
-            .match_indices('@')
+    /// PowerShell's own `@{` and `@(` use the same character, so only an
+    /// `@NAME@` in capitals counts as one of ours.
+    fn placeholders(s: &str) -> Vec<&str> {
+        s.match_indices('@')
             .filter_map(|(i, _)| {
                 let rest = &s[i + 1..];
                 let end = rest.find('@')?;
@@ -434,8 +448,63 @@ mod tests {
                 (!name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
                     .then_some(name)
             })
-            .collect();
-        assert!(left.is_empty(), "a placeholder survived: {left:?}");
+            .collect()
+    }
+
+    fn a_script_path() -> std::path::PathBuf {
+        std::env::temp_dir().join("foothy").join("prompt-99999.ps1")
+    }
+
+    #[test]
+    fn every_placeholder_is_filled_in() {
+        let s = script(&Glyphs::pick(cascadia), None);
+        assert!(
+            placeholders(&s).is_empty(),
+            "a placeholder survived: {:?}",
+            placeholders(&s)
+        );
+        let b = bootstrap(&a_script_path());
+        assert!(
+            placeholders(&b).is_empty(),
+            "a placeholder survived the bootstrap: {:?}",
+            placeholders(&b)
+        );
+    }
+
+    #[test]
+    fn the_command_line_carries_a_path_and_not_the_script() {
+        // Measured with `cargo run -p vt-core --example spawn_limit`:
+        // CreateProcessW refuses a command line over 32767 characters, and the
+        // script encoded whole spends 19815 of them -- 39531 if it is run twice.
+        const ROOM: usize = 4096;
+        let path = a_script_path();
+        let arg = encoded_command(&bootstrap(&path));
+        assert!(arg.len() < ROOM, "{} characters of command line", arg.len());
+        assert!(
+            encoded_command(&script(&Glyphs::pick(nerd), Some(&path))).len() > ROOM,
+            "the script now fits on a command line and this proves nothing"
+        );
+    }
+
+    #[test]
+    fn the_bootstrap_reads_the_file_as_utf8_and_evaluates_what_it_read() {
+        // Measured on 5.1: a BOM-less `\u{276f}` comes back as 226,157,175 from
+        // a dot-sourced .ps1 and from Get-Content, and as 10095 from ReadAllText.
+        let b = bootstrap(&a_script_path());
+        assert!(
+            b.contains("[System.Text.Encoding]::UTF8"),
+            "the read must name its encoding: {b}"
+        );
+        assert!(
+            b.contains("Invoke-Expression"),
+            "a script file obeys ExecutionPolicy and is read in the ANSI codepage: {b}"
+        );
+    }
+
+    #[test]
+    fn the_bootstrap_path_goes_in_as_a_literal_a_quote_cannot_escape() {
+        let b = bootstrap(std::path::Path::new(r"C:\it's\prompt.ps1"));
+        assert!(b.contains(r"'C:\it''s\prompt.ps1'"), "{b}");
     }
 
     #[test]
@@ -458,13 +527,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let size = TermSize::new(100, 20);
+        let file = ScriptFile::new(&script(&Glyphs::pick(cascadia), None));
         let mut cmd = portable_pty::CommandBuilder::new("powershell.exe");
         cmd.args([
             "-NoLogo",
             "-NoProfile",
             "-NoExit",
             "-EncodedCommand",
-            &encoded_command(&script(&Glyphs::pick(cascadia), None)),
+            &file.encoded(),
         ]);
         cmd.cwd(&dir);
         let mut pty = Pty::spawn(cmd, size).expect("spawn");
@@ -506,10 +576,38 @@ mod tests {
         );
     }
 
+    /// The script where the app puts it, so a test spawns the way a pane does.
+    struct ScriptFile(std::path::PathBuf);
+
+    impl ScriptFile {
+        fn new(text: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "foothy-test-prompt-{}-{}.ps1",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, text).expect("no script file");
+            Self(path)
+        }
+
+        fn encoded(&self) -> String {
+            encoded_command(&bootstrap(&self.0))
+        }
+    }
+
+    impl Drop for ScriptFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     struct Session {
         pty: vt_core::pty::Pty,
         term: vt_core::Terminal,
         raw: Vec<u8>,
+        _script: Option<ScriptFile>,
     }
 
     impl Session {
@@ -518,6 +616,12 @@ mod tests {
         }
 
         fn running(script: &str) -> Self {
+            let file = ScriptFile::new(script);
+            let encoded = file.encoded();
+            Self::spawned(&encoded, Some(file))
+        }
+
+        fn spawned(encoded: &str, script: Option<ScriptFile>) -> Self {
             let size = vt_core::TermSize::new(100, 20);
             let mut cmd = portable_pty::CommandBuilder::new("powershell.exe");
             cmd.args([
@@ -525,12 +629,13 @@ mod tests {
                 "-NoProfile",
                 "-NoExit",
                 "-EncodedCommand",
-                &encoded_command(script),
+                encoded,
             ]);
             Self {
                 pty: vt_core::pty::Pty::spawn(cmd, size).expect("spawn"),
                 term: vt_core::Terminal::new(size),
                 raw: Vec::new(),
+                _script: script,
             }
         }
 
@@ -654,6 +759,23 @@ mod tests {
         assert!(s.term.screen_text().contains("\ntwice-7754"));
         assert_eq!(s.shell(), (Idle, Some(0)));
         assert_eq!(s.at("C").len(), 1);
+
+        s.enter("exit");
+        s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
+    }
+
+    #[test]
+    fn a_script_file_that_is_not_there_leaves_the_shell_usable() {
+        let gone = std::env::temp_dir().join("foothy-test-no-such-prompt.ps1");
+        let _ = std::fs::remove_file(&gone);
+        let mut s = Session::spawned(&encoded_command(&bootstrap(&gone)), None);
+
+        s.enter("echo load-$($null -ne $global:__footLoadError)");
+        s.wait("the shell to answer", |s| {
+            s.term.screen_text().contains("load-True")
+        });
+        assert!(s.at("A").is_empty(), "a prompt mark with no script");
+        assert!(s.term.screen_text().contains("PS "), "no stock prompt");
 
         s.enter("exit");
         s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
@@ -984,6 +1106,8 @@ mod diagnostics {
     ///
     /// `FOOTWIN_VALUES` is the chip file the dumped script will read, and
     /// `FOOTWIN_DUMP_VALUES` a path to write that file's real contents to.
+    /// `FOOTWIN_DUMP_BOOTSTRAP` writes the bootstrap that reads `FOOTWIN_DUMP`;
+    /// handing *that* to the probe exercises the path a pane really takes.
     ///
     /// Rust tests cannot tell whether the PowerShell inside is valid; the probe
     /// runs it under ConPTY and shows what the shell actually prints.
@@ -993,7 +1117,14 @@ mod diagnostics {
         let g = Glyphs::pick(|c| !CASCADIA_LACKS.contains(&c));
         let values = std::env::var("FOOTWIN_VALUES").ok().map(PathBuf::from);
         let out = std::env::var("FOOTWIN_DUMP").expect("set FOOTWIN_DUMP to a path");
-        std::fs::write(out, script(&g, values.as_deref())).unwrap();
+        std::fs::write(&out, script(&g, values.as_deref())).unwrap();
+        if let Ok(path) = std::env::var("FOOTWIN_DUMP_BOOTSTRAP") {
+            // Absolute, not canonical: a \\?\ prefix is not something .NET
+            // Framework's ReadAllText opens. The probe runs from another
+            // directory than the test, so a relative path would not be found.
+            let full = std::path::absolute(&out).unwrap_or_else(|_| PathBuf::from(&out));
+            std::fs::write(path, bootstrap(&full)).unwrap();
+        }
         if let Ok(out) = std::env::var("FOOTWIN_DUMP_VALUES") {
             std::fs::write(out, values_file(&g)).unwrap();
         }
