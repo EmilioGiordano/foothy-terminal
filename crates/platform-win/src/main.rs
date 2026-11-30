@@ -500,6 +500,9 @@ struct App {
     /// change. A failed write has nowhere else to go: stderr is gone in
     /// release (windows_subsystem).
     status: Option<String>,
+    /// A note from startup, which no palette has shown yet: the first open
+    /// keeps it instead of clearing it.
+    status_unread: bool,
     launch: session::Launch,
 }
 
@@ -648,6 +651,7 @@ impl App {
             themes: None,
             open: None,
             status: None,
+            status_unread: false,
             launch,
         })
     }
@@ -757,7 +761,7 @@ impl App {
         self.redraw_soon();
     }
 
-    fn new_tab(&mut self) {
+    fn fresh_dir(&self) -> Option<PathBuf> {
         let current = std::env::current_dir().ok();
         let (dir, note) = tabs::new_tab_dir(
             self.cfg.working_directory.as_deref(),
@@ -768,6 +772,11 @@ impl App {
         if let Some(note) = note {
             eprintln!("foothy: {note}");
         }
+        dir
+    }
+
+    fn new_tab(&mut self) {
+        let dir = self.fresh_dir();
         let mut fresh = self.panes.sibling(dir);
         fresh.open(0, self.lone_pane_size(), Some(self.waker()));
         self.tabs.add(&mut self.panes, fresh);
@@ -790,69 +799,52 @@ impl App {
 
     // A window that never opened would save its one empty tab over the session
     // the next launch should restore.
-    fn save_session(&self) {
+    fn save_session(&mut self) {
         if self.window.is_none() {
             return;
         }
         let session = self.tabs.snapshot(&self.panes);
         if let Err(e) = session::save(&session) {
             eprintln!("foothy: could not write {}: {e}", session::FILE);
+            self.note_session(session::save_note());
         }
     }
 
-    fn restore_session(&mut self) -> bool {
-        let wanted = self.cfg.restore_session;
-        let session = match session::load(self.launch, wanted, session::read) {
-            Ok(Some(session)) => session,
-            Ok(None) => return false,
-            Err(why) => {
-                eprintln!(
-                    "foothy: {} {why}: starting without the saved session",
-                    session::FILE
-                );
-                return false;
-            }
-        };
+    /// Unread until a palette has shown it: the open that clears `status`
+    /// would otherwise swallow a note set at startup.
+    fn note_session(&mut self, note: String) {
+        self.status = Some(note);
+        self.status_unread = true;
+    }
 
-        let current = std::env::current_dir().ok();
-        let (dir, note) = tabs::new_tab_dir(
-            self.cfg.working_directory.as_deref(),
-            self.home.as_deref(),
-            current.as_deref(),
-            |p| p.is_dir(),
-        );
-        if let Some(note) = note {
+    fn restore_session(&mut self) -> bool {
+        let dir = self.fresh_dir();
+        let wanted = self.cfg.restore_session;
+        let plan = |tab: &session::Tab| panes::plan(tab, dir.as_deref(), |p| p.is_dir());
+        let opened = session::open(self.launch, wanted, plan);
+        if let Some(note) = opened.note {
             eprintln!("foothy: {note}");
+            self.note_session(note);
         }
-        let plans: Option<Vec<panes::Plan>> = session
-            .tabs
-            .iter()
-            .map(|tab| panes::plan(tab, dir.as_deref(), |p| p.is_dir()))
-            .collect();
-        let Some(plans) = plans else {
-            eprintln!(
-                "foothy: {} has a tab that cannot be rebuilt: starting without the saved session",
-                session::FILE
-            );
+        let Some(restored) = opened.restored else {
             return false;
         };
 
         let area = self.content();
         let waker = self.waker();
         let renderer = &self.renderer;
-        let built = session
+        let built = restored
             .tabs
-            .iter()
-            .zip(plans)
-            .map(|(tab, plan)| {
+            .into_iter()
+            .map(|(name, plan)| {
                 let grid = |w, h| renderer.grid_size(w, h);
                 let panes = self
                     .panes
                     .restore(plan, dir.clone(), area, grid, Some(waker.clone()));
-                (tab.name.clone(), panes)
+                (name, panes)
             })
             .collect();
-        let Some((tabs, panes)) = Tabs::restored(self.home.clone(), built, session.active) else {
+        let Some((tabs, panes)) = Tabs::restored(self.home.clone(), built, restored.active) else {
             return false;
         };
         self.tabs = tabs;
@@ -1303,7 +1295,9 @@ impl App {
         self.cancel_tab_drag();
         self.set_cursor(CursorIcon::Default);
         // A notice belongs to the session that produced it.
-        self.status = None;
+        if !std::mem::take(&mut self.status_unread) {
+            self.status = None;
+        }
 
         let current = self.current_theme.clone();
         let style = self.cfg.prompt_style;
