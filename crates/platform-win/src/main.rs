@@ -834,7 +834,11 @@ impl App {
                 let now = Instant::now();
                 // Taken before the switch: past the fold it moves the rows, and
                 // the grab point must come from the row that was pressed.
-                let pressed = self.side.row(index);
+                let (x, y) = (self.mouse.0 as f32, self.mouse.1 as f32);
+                let grabbed = self
+                    .tabs
+                    .id_at(index)
+                    .and_then(|id| self.side.grab(id, x, y));
                 if let Some(id) = self.tabs.id_at(index)
                     && self.tabs.activate(&mut self.panes, id)
                 {
@@ -845,10 +849,7 @@ impl App {
                     self.rename_tab();
                 } else {
                     self.side_click = Some((now, index));
-                    if let (Some(id), Some(row)) = (self.tabs.id_at(index), pressed) {
-                        let at = (self.mouse.0 as f32, self.mouse.1 as f32);
-                        self.tab_drag = Some(layout::tabs::Drag::new(id, at, row));
-                    }
+                    self.tab_drag = grabbed;
                 }
             }
             Hit::Close(index) => {
