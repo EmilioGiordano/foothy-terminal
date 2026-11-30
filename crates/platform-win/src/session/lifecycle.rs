@@ -73,10 +73,12 @@ pub fn open_in<P>(
     };
     // The file is known good at this one moment, and nine save points must not
     // each pay for a copy.
-    let _ = std::fs::copy(dir.join(FILE), dir.join(BACKUP));
+    let failed = std::fs::copy(dir.join(FILE), dir.join(BACKUP))
+        .err()
+        .map(|e| format!("Could not copy {FILE} to {BACKUP}, so there is no spare ({e})."));
     Opened {
         restored: Some(restored),
-        note: dropped_note(salvaged.dropped + lost),
+        note: one_note([failed, dropped_note(salvaged.dropped + lost)]),
     }
 }
 
@@ -124,6 +126,11 @@ fn reject<P>(dir: &Path, why: &str) -> Opened<P> {
         restored: None,
         note: Some(note),
     }
+}
+
+fn one_note<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
+    let said: Vec<String> = notes.into_iter().flatten().collect();
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 fn dropped_note(dropped: usize) -> Option<String> {
@@ -323,6 +330,30 @@ mod tests {
         assert_eq!(written(&dir.join(BACKUP)), was, "a save rewrote the backup");
         assert_eq!(written(&dir.join(FILE)), smaller.to_json());
         assert_eq!(files(&dir), [BACKUP, FILE]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_that_could_not_be_made_is_said_out_loud_with_whatever_else_went_wrong() {
+        let dir = scratch("backup-blocked");
+        put(&dir, three_tabs().to_json().as_bytes());
+        // A directory at the copy's path is the cheapest write error there is.
+        std::fs::create_dir(dir.join(BACKUP)).unwrap();
+
+        let opened = open_in(&dir, RESTORE, true, all);
+        assert_eq!(opened.restored.expect("three tabs").tabs.len(), 3);
+        let note = opened.note.expect("a note");
+        assert!(note.contains(BACKUP), "{note}");
+
+        put(
+            &dir,
+            br#"{"version":1,"tabs":[{"tree":{}},{"name":"no tree"}]}"#,
+        );
+        let both = open_in(&dir, RESTORE, true, all).note.expect("a note");
+        assert!(
+            both.contains(BACKUP) && both.contains("1 saved tab"),
+            "{both}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
