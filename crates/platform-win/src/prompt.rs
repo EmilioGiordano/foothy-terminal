@@ -276,8 +276,11 @@ function global:__footCommandName($line) {
   }
   if ($n.Length -lt 1 -or $n.Length -gt 64) { return '' }
   # The name goes inside an OSC: a semicolon would read as another field, and
-  # a control character would end the sequence early.
-  if ($n -cnotmatch '^[^\u0000-\u001f\u007f-\u009f;]+$') { return '' }
+  # a control character would end the sequence early. A quote would close the
+  # span the terminal reads back, and no Windows path may hold one.
+  if ($n -cnotmatch '^[^\u0000-\u001f\u007f-\u009f;"]+$') { return '' }
+  # A path with a space goes out quoted, or the terminal reads only up to it.
+  if ($n -match '\s') { return '"' + $n + '"' }
   return $n
 }
 
@@ -305,10 +308,9 @@ try {
 } catch { }
 "#;
 
-// A file, not the command line: CreateProcessW takes 32767 characters and the
-// script encoded whole already spends 19815 of them. Evaluated with the
-// encoding named, not dot-sourced: 5.1 reads a BOM-less .ps1 in the ANSI
-// codepage, mangling the chip glyphs, and a script file obeys ExecutionPolicy.
+// Evaluated with the encoding named, not dot-sourced: 5.1 reads a BOM-less
+// .ps1 in the ANSI codepage, mangling the chip glyphs, and a script file obeys
+// ExecutionPolicy.
 const BOOTSTRAP: &str = r#"
 try {
   Invoke-Expression ([System.IO.File]::ReadAllText('@SCRIPT@', [System.Text.Encoding]::UTF8))
@@ -346,7 +348,6 @@ pub fn script(g: &Glyphs, values: Option<&std::path::Path>) -> String {
         .replace("@VALUES@", &path)
 }
 
-/// What `-EncodedCommand` carries: it reads the script out of `path` and runs it.
 pub fn bootstrap(path: &std::path::Path) -> String {
     BOOTSTRAP.replace("@SCRIPT@", &literal(path))
 }
@@ -509,17 +510,17 @@ mod tests {
     }
 
     #[test]
-    fn the_bootstrap_reads_the_file_as_utf8_and_evaluates_what_it_read() {
+    fn the_bootstrap_names_its_encoding_and_evaluates_the_text() {
         // Measured on 5.1: a BOM-less `\u{276f}` comes back as 226,157,175 from
         // a dot-sourced .ps1 and from Get-Content, and as 10095 from ReadAllText.
         let b = bootstrap(&a_script_path());
         assert!(
             b.contains("[System.Text.Encoding]::UTF8"),
-            "the read must name its encoding: {b}"
+            "the read names no encoding: {b}"
         );
         assert!(
             b.contains("Invoke-Expression"),
-            "a script file obeys ExecutionPolicy and is read in the ANSI codepage: {b}"
+            "the text is not evaluated, it is run as a script file: {b}"
         );
     }
 
@@ -598,7 +599,6 @@ mod tests {
         );
     }
 
-    /// The script where the app puts it, so a test spawns the way a pane does.
     struct ScriptFile(std::path::PathBuf);
 
     impl ScriptFile {
@@ -769,18 +769,26 @@ mod tests {
         assert_eq!(s.at("A").len(), 5);
         assert_eq!(s.term.command_name(), None, "the prompt is back");
 
-        let quoted = r"'C:\Windows\System32\cmd.exe'";
-        s.enter(quoted);
+        s.enter(r"'C:\Windows\System32\cmd.exe'");
         s.wait("the sixth prompt", |s| s.at("B").len() == 6);
+
+        s.enter(r"'C:\Program Files\nope-4471.exe' --flag");
+        s.wait("the seventh prompt", |s| s.at("B").len() == 7);
         assert_eq!(
             s.started(),
             [
                 "Start-Sleep",
                 "Start-Sleep",
                 "cmd",
-                r"C:\Windows\System32\cmd.exe"
+                r"C:\Windows\System32\cmd.exe",
+                r#""C:\Program Files\nope-4471.exe""#
             ],
-            "only the first token, and a quoted path is not cut at its space"
+            "the first token only, and a path with a space goes out quoted whole"
+        );
+        assert_eq!(
+            layout::icon::command_name(s.started().last().expect("a start mark")),
+            "nope-4471",
+            "and the icon reads the program out of it"
         );
 
         s.enter("exit");

@@ -1,8 +1,3 @@
-//! Line-art masks for the tab icons, synthesised per size.
-//!
-//! The font carries none of these, so they are stroked here the way
-//! `builtin` stroked the chip's glyphs and handed to the caller as coverage.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mask {
     Claude,
@@ -10,17 +5,14 @@ pub enum Mask {
     Repo,
     Home,
     Folder,
-    /// The dashed box an agent's monogram sits in until its logo is loaded.
     Agent,
 }
 
-/// Side of the grid the shapes are drawn on, in design units.
 const GRID: f32 = 16.0;
 const STROKE: f32 = 1.4;
 const CLAUDE_STROKE: f32 = 1.9;
 const SUB: usize = 4;
 
-/// Coverage the size of `w` by `h`, the shape centred in the square that fits.
 pub fn coverage(mask: Mask, w: usize, h: usize) -> Option<Vec<u8>> {
     if w == 0 || h == 0 {
         return None;
@@ -91,7 +83,6 @@ fn repo(x: f32, y: f32) -> bool {
     if segment(x, y, 5.0, 5.9, 5.0, 10.1, STROKE) {
         return true;
     }
-    // The limb leaves the spine and curves up to the third node.
     bezier(x, y, (5.0, 8.8), (9.6, 8.8), (11.4, 5.9))
 }
 
@@ -187,8 +178,6 @@ fn ring(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> bool {
     (d - r).abs() <= STROKE / 2.0
 }
 
-/// Distance from a point to a segment, against half the stroke width: the ends
-/// come out round.
 fn segment(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32) -> bool {
     let (dx, dy) = (x1 - x0, y1 - y0);
     let len2 = dx * dx + dy * dy;

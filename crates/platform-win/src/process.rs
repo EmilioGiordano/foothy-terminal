@@ -3,12 +3,12 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 
-struct Entry {
-    pid: u32,
-    parent: u32,
-}
-
-fn entries() -> Vec<Entry> {
+/// Walks every process on the machine: call it when the user closes a tab,
+/// never from a timer (docs/02 §3: idle costs 0% CPU).
+pub fn children_of(parents: &[u32]) -> Vec<u32> {
+    if parents.is_empty() {
+        return Vec::new();
+    }
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Vec::new();
@@ -19,27 +19,13 @@ fn entries() -> Vec<Entry> {
     let mut out = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
     while more {
-        out.push(Entry {
-            pid: entry.th32ProcessID,
-            parent: entry.th32ParentProcessID,
-        });
+        if parents.contains(&entry.th32ParentProcessID) {
+            out.push(entry.th32ProcessID);
+        }
         more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
     }
     unsafe { CloseHandle(snapshot) };
     out
-}
-
-/// Walks every process on the machine: call it when the user closes a tab,
-/// never from a timer (docs/02 §3: idle costs 0% CPU).
-pub fn children_of(parents: &[u32]) -> Vec<u32> {
-    if parents.is_empty() {
-        return Vec::new();
-    }
-    entries()
-        .into_iter()
-        .filter(|e| parents.contains(&e.parent))
-        .map(|e| e.pid)
-        .collect()
 }
 
 #[cfg(test)]

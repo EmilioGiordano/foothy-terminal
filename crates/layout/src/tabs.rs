@@ -283,7 +283,6 @@ impl Geometry {
         Rect::new(row.right() - w, row.y + INSET, w, self.cell.1)
     }
 
-    /// Two cells wide, so the agent monogram fits inside it.
     pub fn icon(&self, row: Rect) -> Rect {
         let wanted = 2.0 * self.cell.0;
         let x = if self.collapsed {

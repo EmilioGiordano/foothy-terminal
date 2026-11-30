@@ -198,24 +198,16 @@ impl Tabs {
 
     fn refresh(&mut self, active: &Panes) {
         let shown = self.strip.active();
-        let mut seen: Vec<(TabId, Option<PathBuf>, Option<String>)> = Vec::new();
-        for id in self.meta.keys() {
+        for (id, meta) in &mut self.meta {
             let panes = if *id == shown {
                 Some(active)
             } else {
                 self.background.get(id)
             };
             let Some(panes) = panes else { continue };
-            seen.push((
-                *id,
-                panes.dir().map(Path::to_path_buf),
-                panes.command().map(str::to_string),
-            ));
-        }
-        for (id, dir, command) in seen {
-            if let Some(meta) = self.meta.get_mut(&id) {
-                meta.show(dir.as_deref(), self.home.as_deref());
-                meta.command = command;
+            meta.show(panes.dir(), self.home.as_deref());
+            if meta.command.as_deref() != panes.command() {
+                meta.command = panes.command().map(str::to_string);
             }
         }
     }
