@@ -6,14 +6,13 @@ use std::rc::Rc;
 use png::{BitDepth, ColorType, Decoder, Limits, OutputInfo, Transformations};
 use render::image::Rgba;
 
-/// A logo is a file the user dropped in a folder, so it may have come from
-/// anywhere: every cap is checked against the header before anything is
-/// allocated for the pixels.
+/// A small file can declare an enormous image, so these are checked against
+/// the header before anything is allocated for the pixels.
 const MAX_SIDE: u32 = 2048;
 const MAX_PIXELS: u64 = 1024 * 1024;
 const MAX_FILE: u64 = 8 << 20;
 const MAX_DECODE: usize = 24 << 20;
-/// Entries, not bytes: two per tab at most, and a tab's logo is 1-4 KiB.
+/// Entries, not bytes.
 const CACHE: usize = 64;
 
 pub struct Logos {
@@ -63,9 +62,8 @@ impl Logos {
         found
     }
 
-    /// The mapping first, then `<command>.png` in the folder. A mapped value
-    /// that is not absolute joins the folder rather than the process's current
-    /// directory, which a user never set.
+    /// A mapped value that is not absolute joins the icons folder, never the
+    /// process's current directory, which the user did not choose.
     fn candidates(&self, name: &str) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if let Some(value) = self.mapped.get(name) {

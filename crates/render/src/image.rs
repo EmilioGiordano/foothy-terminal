@@ -17,8 +17,7 @@ impl Rgba {
         Some(Self { w, h, pixels })
     }
 
-    /// Aspect kept, centred later by `draw`. Never enlarged: a logo smaller
-    /// than the box stays pixel-exact instead of being smeared up to it.
+    /// Never enlarged: a logo smaller than the box stays pixel-exact.
     pub fn fitted(&self, box_w: usize, box_h: usize) -> Option<Self> {
         if box_w == 0 || box_h == 0 {
             return None;

@@ -306,8 +306,7 @@ impl Canvas<'_> {
 /// The monogram goes inside the dashed box, which is why it is drawn smaller
 /// than a cell rather than with `draw_text`.
 ///
-/// `logo` is the user's own file for this command: it replaces the whole
-/// ladder, the built-in Claude mark included.
+/// A `logo` outranks `icon`, the built-in Claude mark included.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_icon(
     renderer: &mut Renderer,
