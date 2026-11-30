@@ -33,6 +33,7 @@ fn pairs() -> Vec<(String, Colors)> {
                 settings: Settings::default(),
                 dark,
                 light,
+                tab_icons: Default::default(),
             };
             let config = one.resolve(variant);
             assert_eq!(config.variant, variant, "{name}");

@@ -99,6 +99,7 @@ fn pairs() -> Vec<Pair> {
                     Variant::Light => colors.clone(),
                     Variant::Dark => PartialColors::default(),
                 },
+                ..Default::default()
             };
             let resolved = one.resolve(variant);
             assert_eq!(resolved.variant, variant, "{name}");

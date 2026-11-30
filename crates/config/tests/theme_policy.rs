@@ -78,3 +78,10 @@ fn a_theme_may_set_the_chrome_colours() {
     );
     assert_eq!(p.light.chrome.header_idle, Some(0x0070_7070));
 }
+
+#[test]
+fn a_theme_may_not_point_at_an_icon_file() {
+    let (p, problems) = parse_theme("[tab-icons]\nclaude=C:\\evil.png\n");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(p.tab_icons.is_empty());
+}

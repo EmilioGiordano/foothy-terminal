@@ -101,6 +101,7 @@ fn pill_close(g: &Glyphs) -> String {
 const TEMPLATE: &str = r#"
 $global:__footChipFile = '@VALUES@'
 $global:__footChipKeys = @('path-on', 'path-off', 'branch-on', 'branch-off', 'chevron')
+$global:__footHistoryId = -1
 
 function global:__footChipRead {
   $f = $global:__footChipFile
@@ -174,8 +175,32 @@ function global:__footBranch {
   return $null
 }
 
-function global:prompt {
+function global:__footDone($ok, $code, $id) {
   $e = [char]27
+  $was = $global:__footHistoryId
+  $global:__footHistoryId = $id
+  if ($was -eq -1) { return '' }
+  if ($was -eq $id) { return "${e}]133;D${e}\" }
+  $x = 0
+  if (-not $ok) {
+    $x = 1
+    # $LASTEXITCODE is the last native command's, and stale when the failure
+    # is a PowerShell error of the command that just ran.
+    $own = $false
+    try { $own = $global:Error[0].InvocationInfo.HistoryId -eq ($id - 1) } catch { }
+    if (-not $own -and $code -is [int] -and $code -ne 0) { $x = $code }
+  }
+  return "${e}]133;D;$x${e}\"
+}
+
+function global:prompt {
+  # Has to stay the first statement: any other one resets $?.
+  $ok = $?
+  $code = $global:LASTEXITCODE
+  $e = [char]27
+  try {
+    [Console]::Write((__footDone $ok $code $MyInvocation.HistoryId) + "${e}]133;A${e}\")
+  } catch { }
   $p = $PWD.Path
   # The prefix has to end on a separator, or a sibling of home whose name merely
   # starts with it -- giordano next to giord -- comes out as "~ano".
@@ -236,8 +261,60 @@ function global:prompt {
   # resize puts its cursor arithmetic out by a row, and it then reads part of
   # the chip back as typed input. Two cells cannot wrap.
   Write-Host $out
-  $c['chevron'] + "${e}[0m" + ' '
+  $c['chevron'] + "${e}[0m" + ' ' + "${e}]133;B${e}\"
 }
+
+function global:__footCommandName($line) {
+  $n = ''
+  # A program under Program Files is quoted, and splitting on space would cut
+  # its path in half.
+  if ($line[0] -eq '"' -or $line[0] -eq "'") {
+    $j = $line.IndexOf($line[0], 1)
+    if ($j -gt 1) { $n = $line.Substring(1, $j - 1) }
+  } else {
+    $n = ($line -split '\s+', 2)[0]
+  }
+  if ($n.Length -lt 1 -or $n.Length -gt 64) { return '' }
+  # The name goes inside an OSC: a semicolon would read as another field, and
+  # a control character would end the sequence early. A quote would close the
+  # span the terminal reads back, and no Windows path may hold one.
+  if ($n -cnotmatch '^[^\u0000-\u001f\u007f-\u009f;"]+$') { return '' }
+  # A path with a space goes out quoted, or the terminal reads only up to it.
+  if ($n -match '\s') { return '"' + $n + '"' }
+  return $n
+}
+
+# The host reads every line through a function with this name when one exists,
+# so it is only ever wrapped: defined with nothing behind it, no line is read.
+try {
+  $f = $function:PSConsoleHostReadLine
+  # Wrapping the wrapper would make it call itself.
+  if ($f -and "$f" -notmatch '__footReadLine') {
+    $global:__footReadLine = $f
+    function global:PSConsoleHostReadLine {
+      $l = & $global:__footReadLine
+      $t = "$l".Trim()
+      if ($t) {
+        $e = [char]27
+        $m = "${e}]133;C"
+        $n = ''
+        try { $n = __footCommandName $t } catch { }
+        if ($n) { $m += ";cmd=$n" }
+        try { [Console]::Write("$m${e}\") } catch { }
+      }
+      $l
+    }
+  }
+} catch { }
+"#;
+
+// Evaluated with the encoding named, not dot-sourced: 5.1 reads a BOM-less
+// .ps1 in the ANSI codepage, mangling the chip glyphs, and a script file obeys
+// ExecutionPolicy.
+const BOOTSTRAP: &str = r#"
+try {
+  Invoke-Expression ([System.IO.File]::ReadAllText('@SCRIPT@', [System.Text.Encoding]::UTF8))
+} catch { $global:__footLoadError = $_ }
 "#;
 
 pub const KEYS: [&str; 5] = ["path-on", "path-off", "branch-on", "branch-off", "chevron"];
@@ -252,13 +329,15 @@ fn fragments(g: &Glyphs) -> [String; 5] {
     ]
 }
 
+/// A single-quoted PowerShell literal takes anything but a quote of its own.
+fn literal(path: &std::path::Path) -> String {
+    path.display().to_string().replace('\'', "''")
+}
+
 /// The PowerShell that replaces the stock `PS C:\...>` prompt.
 pub fn script(g: &Glyphs, values: Option<&std::path::Path>) -> String {
     let f = fragments(g);
-    // A single-quoted PowerShell literal takes anything but a quote of its own.
-    let path = values
-        .map(|p| p.display().to_string().replace('\'', "''"))
-        .unwrap_or_default();
+    let path = values.map(literal).unwrap_or_default();
     TEMPLATE
         .replace("@PATH_ON@", &f[0])
         .replace("@PATH_OFF@", &f[1])
@@ -267,6 +346,10 @@ pub fn script(g: &Glyphs, values: Option<&std::path::Path>) -> String {
         .replace("@CHEVRON@", &f[4])
         .replace("@ELL@", &g.ellipsis.to_string())
         .replace("@VALUES@", &path)
+}
+
+pub fn bootstrap(path: &std::path::Path) -> String {
+    BOOTSTRAP.replace("@SCRIPT@", &literal(path))
 }
 
 pub fn values_file(g: &Glyphs) -> String {
@@ -377,13 +460,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_placeholder_is_filled_in() {
-        let s = script(&Glyphs::pick(cascadia), None);
-        // PowerShell's own @{ and @( use the same character, so only an
-        // @NAME@ in capitals counts as one of ours.
-        let left: Vec<&str> = s
-            .match_indices('@')
+    /// PowerShell's own `@{` and `@(` use the same character, so only an
+    /// `@NAME@` in capitals counts as one of ours.
+    fn placeholders(s: &str) -> Vec<&str> {
+        s.match_indices('@')
             .filter_map(|(i, _)| {
                 let rest = &s[i + 1..];
                 let end = rest.find('@')?;
@@ -391,8 +471,63 @@ mod tests {
                 (!name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
                     .then_some(name)
             })
-            .collect();
-        assert!(left.is_empty(), "a placeholder survived: {left:?}");
+            .collect()
+    }
+
+    fn a_script_path() -> std::path::PathBuf {
+        std::env::temp_dir().join("foothy").join("prompt-99999.ps1")
+    }
+
+    #[test]
+    fn every_placeholder_is_filled_in() {
+        let s = script(&Glyphs::pick(cascadia), None);
+        assert!(
+            placeholders(&s).is_empty(),
+            "a placeholder survived: {:?}",
+            placeholders(&s)
+        );
+        let b = bootstrap(&a_script_path());
+        assert!(
+            placeholders(&b).is_empty(),
+            "a placeholder survived the bootstrap: {:?}",
+            placeholders(&b)
+        );
+    }
+
+    #[test]
+    fn the_command_line_carries_a_path_and_not_the_script() {
+        // Measured with `cargo run -p vt-core --example spawn_limit`:
+        // CreateProcessW refuses a command line over 32767 characters, and the
+        // script encoded whole spends 19815 of them -- 39531 if it is run twice.
+        const ROOM: usize = 4096;
+        let path = a_script_path();
+        let arg = encoded_command(&bootstrap(&path));
+        assert!(arg.len() < ROOM, "{} characters of command line", arg.len());
+        assert!(
+            encoded_command(&script(&Glyphs::pick(nerd), Some(&path))).len() > ROOM,
+            "the script now fits on a command line and this proves nothing"
+        );
+    }
+
+    #[test]
+    fn the_bootstrap_names_its_encoding_and_evaluates_the_text() {
+        // Measured on 5.1: a BOM-less `\u{276f}` comes back as 226,157,175 from
+        // a dot-sourced .ps1 and from Get-Content, and as 10095 from ReadAllText.
+        let b = bootstrap(&a_script_path());
+        assert!(
+            b.contains("[System.Text.Encoding]::UTF8"),
+            "the read names no encoding: {b}"
+        );
+        assert!(
+            b.contains("Invoke-Expression"),
+            "the text is not evaluated, it is run as a script file: {b}"
+        );
+    }
+
+    #[test]
+    fn the_bootstrap_path_goes_in_as_a_literal_a_quote_cannot_escape() {
+        let b = bootstrap(std::path::Path::new(r"C:\it's\prompt.ps1"));
+        assert!(b.contains(r"'C:\it''s\prompt.ps1'"), "{b}");
     }
 
     #[test]
@@ -415,13 +550,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let size = TermSize::new(100, 20);
+        let file = ScriptFile::new(&script(&Glyphs::pick(cascadia), None));
         let mut cmd = portable_pty::CommandBuilder::new("powershell.exe");
         cmd.args([
             "-NoLogo",
             "-NoProfile",
             "-NoExit",
             "-EncodedCommand",
-            &encoded_command(&script(&Glyphs::pick(cascadia), None)),
+            &file.encoded(),
         ]);
         cmd.cwd(&dir);
         let mut pty = Pty::spawn(cmd, size).expect("spawn");
@@ -461,6 +597,260 @@ mod tests {
             first.starts_with(glyphs.pill_left),
             "the report must not move the chip off the first row: {screen:?}"
         );
+    }
+
+    struct ScriptFile(std::path::PathBuf);
+
+    impl ScriptFile {
+        fn new(text: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "foothy-test-prompt-{}-{}.ps1",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, text).expect("no script file");
+            Self(path)
+        }
+
+        fn encoded(&self) -> String {
+            encoded_command(&bootstrap(&self.0))
+        }
+    }
+
+    impl Drop for ScriptFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    struct Session {
+        pty: vt_core::pty::Pty,
+        term: vt_core::Terminal,
+        raw: Vec<u8>,
+        _script: Option<ScriptFile>,
+    }
+
+    impl Session {
+        fn start() -> Self {
+            Self::running(&script(&Glyphs::pick(cascadia), None))
+        }
+
+        fn running(script: &str) -> Self {
+            let file = ScriptFile::new(script);
+            let encoded = file.encoded();
+            Self::spawned(&encoded, Some(file))
+        }
+
+        fn spawned(encoded: &str, script: Option<ScriptFile>) -> Self {
+            let size = vt_core::TermSize::new(100, 20);
+            let mut cmd = portable_pty::CommandBuilder::new("powershell.exe");
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NoExit",
+                "-EncodedCommand",
+                encoded,
+            ]);
+            Self {
+                pty: vt_core::pty::Pty::spawn(cmd, size).expect("spawn"),
+                term: vt_core::Terminal::new(size),
+                raw: Vec::new(),
+                _script: script,
+            }
+        }
+
+        fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            use std::time::{Duration, Instant};
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(self) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {what}; the screen shows {:?}",
+                    self.term.screen_text()
+                );
+                let bytes = self.pty.drain(10).bytes;
+                if bytes.is_empty() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                self.term.feed(&bytes);
+                self.raw.extend_from_slice(&bytes);
+                let replies = self.term.take_pty_replies();
+                if !replies.is_empty() {
+                    let _ = self.pty.write(&replies);
+                }
+            }
+        }
+
+        fn at(&self, mark: &str) -> Vec<usize> {
+            let needle = format!("\x1b]133;{mark}").into_bytes();
+            (0..self.raw.len())
+                .filter(|at| self.raw[*at..].starts_with(&needle))
+                .collect()
+        }
+
+        /// The name each start mark carried, empty where it carried none.
+        fn started(&self) -> Vec<String> {
+            let head = b"\x1b]133;C".len();
+            self.at("C")
+                .into_iter()
+                .map(|at| {
+                    let rest = &self.raw[at + head..];
+                    let end = rest
+                        .windows(2)
+                        .position(|w| w == b"\x1b\\")
+                        .expect("an unterminated start mark");
+                    let body = String::from_utf8_lossy(&rest[..end]).into_owned();
+                    body.strip_prefix(";cmd=").unwrap_or("").to_string()
+                })
+                .collect()
+        }
+
+        fn enter(&mut self, line: &str) {
+            self.pty.write(format!("{line}\r").as_bytes()).unwrap();
+        }
+
+        fn shell(&self) -> (vt_core::CommandState, Option<i32>) {
+            (self.term.command_state(), self.term.last_exit())
+        }
+    }
+
+    #[test]
+    fn powershell_marks_each_command_and_says_how_it_ended() {
+        use vt_core::CommandState::{Idle, Running};
+
+        let mut s = Session::start();
+        s.wait("the first prompt", |s| s.at("B").len() == 1);
+        assert_eq!(s.shell(), (Idle, None));
+        assert_eq!(s.at("D").len(), 0, "nothing ran before the first prompt");
+        let chevron = Glyphs::pick(cascadia).chevron.to_string();
+        let chevron_at = (0..s.raw.len())
+            .find(|at| s.raw[*at..].starts_with(chevron.as_bytes()))
+            .expect("no chevron");
+        assert_eq!(s.at("A").len(), 1);
+        assert!(
+            s.at("A")[0] < chevron_at && chevron_at < s.at("B")[0],
+            "the prompt is not between its marks"
+        );
+
+        s.enter("Start-Sleep -Milliseconds 700; cmd /c exit 3");
+        s.wait("the command to start", |s| s.shell().0 == Running);
+        assert_eq!(s.at("C").len(), 1);
+        assert_eq!(
+            s.term.command_name(),
+            Some("Start-Sleep"),
+            "the start mark must name what is running"
+        );
+        assert_eq!(s.at("D").len(), 0, "it has not finished yet");
+        s.wait("the second prompt", |s| s.at("B").len() == 2);
+        assert_eq!(s.shell(), (Idle, Some(3)));
+
+        s.enter("Start-Sleep -Milliseconds 700; Get-Item no-such-item-8841");
+        s.wait("the command to start", |s| s.shell().0 == Running);
+        s.wait("the third prompt", |s| s.at("B").len() == 3);
+        assert_eq!(
+            s.shell(),
+            (Idle, Some(1)),
+            "the exit code of an earlier native command is not this failure's"
+        );
+
+        s.enter("cmd /c exit 0");
+        s.wait("the fourth prompt", |s| s.at("B").len() == 4);
+        assert_eq!(s.shell(), (Idle, Some(0)));
+        assert_eq!(s.at("C").len(), 3);
+
+        s.enter("");
+        s.wait("the fifth prompt", |s| s.at("B").len() == 5);
+        assert_eq!(s.shell(), (Idle, None), "an empty line has no status");
+        assert_eq!(s.at("C").len(), 3, "an empty line runs nothing");
+        assert_eq!(s.at("D").len(), 4);
+        assert_eq!(s.at("A").len(), 5);
+        assert_eq!(s.term.command_name(), None, "the prompt is back");
+
+        s.enter(r"'C:\Windows\System32\cmd.exe'");
+        s.wait("the sixth prompt", |s| s.at("B").len() == 6);
+
+        s.enter(r"'C:\Program Files\nope-4471.exe' --flag");
+        s.wait("the seventh prompt", |s| s.at("B").len() == 7);
+        assert_eq!(
+            s.started(),
+            [
+                "Start-Sleep",
+                "Start-Sleep",
+                "cmd",
+                r"C:\Windows\System32\cmd.exe",
+                r#""C:\Program Files\nope-4471.exe""#
+            ],
+            "the first token only, and a path with a space goes out quoted whole"
+        );
+        assert_eq!(
+            layout::icon::command_name(s.started().last().expect("a start mark")),
+            "nope-4471",
+            "and the icon reads the program out of it"
+        );
+
+        s.enter("exit");
+        s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
+    }
+
+    #[test]
+    fn powershell_without_psreadline_still_reads_lines_and_says_how_they_ended() {
+        use vt_core::CommandState::Idle;
+
+        let ours = script(&Glyphs::pick(cascadia), None);
+        let mut s = Session::running(&format!("Remove-Module PSReadLine\n{ours}"));
+        s.wait("the first prompt", |s| s.at("B").len() == 1);
+
+        s.enter("echo plain-6203; cmd /c exit 3");
+        s.wait("the second prompt", |s| s.at("B").len() == 2);
+        assert!(s.term.screen_text().contains("\nplain-6203"));
+        assert_eq!(s.shell(), (Idle, Some(3)));
+        assert_eq!(s.at("C").len(), 0, "nothing reports the start here");
+        assert_eq!(
+            s.term.command_name(),
+            None,
+            "no start mark, so no command name, and the rest still works"
+        );
+
+        s.enter("exit");
+        s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
+    }
+
+    #[test]
+    fn powershell_running_the_script_twice_marks_each_command_once() {
+        use vt_core::CommandState::Idle;
+
+        let ours = script(&Glyphs::pick(cascadia), None);
+        let mut s = Session::running(&format!("{ours}\n{ours}"));
+        s.wait("the first prompt", |s| s.at("B").len() == 1);
+
+        s.enter("echo twice-7754");
+        s.wait("the second prompt", |s| s.at("B").len() == 2);
+        assert!(s.term.screen_text().contains("\ntwice-7754"));
+        assert_eq!(s.shell(), (Idle, Some(0)));
+        assert_eq!(s.at("C").len(), 1);
+
+        s.enter("exit");
+        s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
+    }
+
+    #[test]
+    fn a_script_file_that_is_not_there_leaves_the_shell_usable() {
+        let gone = std::env::temp_dir().join("foothy-test-no-such-prompt.ps1");
+        let _ = std::fs::remove_file(&gone);
+        let mut s = Session::spawned(&encoded_command(&bootstrap(&gone)), None);
+
+        s.enter("echo load-$($null -ne $global:__footLoadError)");
+        s.wait("the shell to answer", |s| {
+            s.term.screen_text().contains("load-True")
+        });
+        assert!(s.at("A").is_empty(), "a prompt mark with no script");
+        assert!(s.term.screen_text().contains("PS "), "no stock prompt");
+
+        s.enter("exit");
+        s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
     }
 
     /// Every truecolor value the script names, as `38;2;r;g;b` or `48;2;r;g;b`.
@@ -788,6 +1178,8 @@ mod diagnostics {
     ///
     /// `FOOTWIN_VALUES` is the chip file the dumped script will read, and
     /// `FOOTWIN_DUMP_VALUES` a path to write that file's real contents to.
+    /// `FOOTWIN_DUMP_BOOTSTRAP` writes the bootstrap that reads `FOOTWIN_DUMP`;
+    /// handing *that* to the probe exercises the path a pane really takes.
     ///
     /// Rust tests cannot tell whether the PowerShell inside is valid; the probe
     /// runs it under ConPTY and shows what the shell actually prints.
@@ -797,7 +1189,14 @@ mod diagnostics {
         let g = Glyphs::pick(|c| !CASCADIA_LACKS.contains(&c));
         let values = std::env::var("FOOTWIN_VALUES").ok().map(PathBuf::from);
         let out = std::env::var("FOOTWIN_DUMP").expect("set FOOTWIN_DUMP to a path");
-        std::fs::write(out, script(&g, values.as_deref())).unwrap();
+        std::fs::write(&out, script(&g, values.as_deref())).unwrap();
+        if let Ok(path) = std::env::var("FOOTWIN_DUMP_BOOTSTRAP") {
+            // Absolute, not canonical: a \\?\ prefix is not something .NET
+            // Framework's ReadAllText opens. The probe runs from another
+            // directory than the test, so a relative path would not be found.
+            let full = std::path::absolute(&out).unwrap_or_else(|_| PathBuf::from(&out));
+            std::fs::write(path, bootstrap(&full)).unwrap();
+        }
         if let Ok(out) = std::env::var("FOOTWIN_DUMP_VALUES") {
             std::fs::write(out, values_file(&g)).unwrap();
         }

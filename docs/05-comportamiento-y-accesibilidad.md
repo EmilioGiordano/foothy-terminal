@@ -233,6 +233,27 @@ Rellenada, para defenderla:
 | ¿Contraste mínimo automático? | Fase 4 | Medio coste, gran ganancia con temas de terceros. |
 | ¿IME? | Fase 4 | Alto coste, aislado en capa 3. |
 | ¿Configurable por el usuario? | Archivo de texto, sin GUI de settings | Como foot. La GUI de config es otro proyecto. |
+| ¿Soltar una tab arrastrada fuera de la sidebar la reordena? | **Sí** | La lista es vertical: la posición sólo depende de la `y`. Ver abajo. |
+
+
+### 4.1 Arrastrar una tab y soltarla fuera de la sidebar
+
+Al reordenar tabs, el destino se decide **sólo con la coordenada vertical** del puntero.
+La `x` no se vuelve a mirar después del clic inicial: no hay regla de «cancelar al salir»,
+y soltar sobre el área de la terminal, a cualquier distancia, reordena igual.
+
+Es deliberado. La lista es vertical, así que la única coordenada que lleva información es
+la `y`, y el feedback es fiel durante todo el gesto: la fila levantada queda recortada
+dentro de la sidebar y la línea de inserción se dibuja ahí, de modo que ya se ve dónde va
+a caer antes de soltar. Cancelar al salir haría frágil un arrastre largo, que es justo
+cuando más lejos se va el puntero.
+
+Para cancelar hay dos salidas explícitas: `Esc`, o el botón derecho con el izquierdo
+todavía apretado.
+
+No hay test que lo fije, y es a propósito: la `x` no es un parámetro de la función que
+decide el destino, así que una aserción sobre esto no estaría comprobando el
+comportamiento sino la firma, y no podría fallar nunca.
 
 ---
 

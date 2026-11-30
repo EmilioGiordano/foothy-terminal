@@ -171,3 +171,13 @@ fn a_lone_chrome_override_does_not_hide_a_theme_that_is_only_light() {
     assert_eq!(resolved.colors.background, 0xee_eeee);
     assert_eq!(resolved.colors.chrome.sidebar_accent, None);
 }
+
+#[test]
+fn tab_icons_merge_one_command_at_a_time() {
+    let base = p("[tab-icons]\ncodex=a.png\ncargo=b.png\n");
+    let over = p("[tab-icons]\ncargo=c.png\nclaude=d.png\n");
+    let m = merge(base, over);
+    assert_eq!(m.tab_icons.get("codex").map(String::as_str), Some("a.png"));
+    assert_eq!(m.tab_icons.get("cargo").map(String::as_str), Some("c.png"));
+    assert_eq!(m.tab_icons.get("claude").map(String::as_str), Some("d.png"));
+}

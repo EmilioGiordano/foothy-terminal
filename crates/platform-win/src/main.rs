@@ -6,6 +6,7 @@ mod chrome;
 mod clipboard;
 mod config_file;
 mod frame;
+mod logo;
 mod overlay;
 mod palette;
 mod panes;
@@ -13,6 +14,7 @@ mod process;
 mod prompt;
 mod sidebar;
 mod tabs;
+mod tooltip;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -49,14 +51,25 @@ const CLOSE_GLYPHS: [char; 4] = ['×', '╳', '⨯', 'x'];
 const FOCUS_GLYPHS: [char; 3] = ['▍', '▌', '|'];
 
 fn prompt_command(cfg: &config::Config, renderer: &Renderer) -> Option<String> {
+    prompt_command_in(cfg, |c| renderer.has_glyph(c), &config_file::scratch_dir())
+}
+
+fn prompt_command_in(
+    cfg: &config::Config,
+    has_glyph: impl Fn(char) -> bool,
+    dir: &std::path::Path,
+) -> Option<String> {
     if !cfg.prompt {
         return None;
     }
-    let glyphs = prompt::Glyphs::pick(|c| renderer.has_glyph(c));
-    Some(prompt::encoded_command(&prompt::script(
-        &glyphs,
-        Some(&config_file::chip_path()),
-    )))
+    let glyphs = prompt::Glyphs::pick(has_glyph);
+    let text = prompt::script(&glyphs, Some(&dir.join(config_file::chip_file())));
+    let path = dir.join(config_file::script_file());
+    if let Err(e) = config_file::save_script_in(dir, &text) {
+        eprintln!("foothy: could not write {}: {e}", path.display());
+        return None;
+    }
+    Some(prompt::encoded_command(&prompt::bootstrap(&path)))
 }
 
 fn chip_values(cfg: &config::Config, renderer: &Renderer) -> Option<String> {
@@ -131,6 +144,14 @@ fn hover_of(hit: Hit) -> Hit {
         Hit::Edge | Hit::Blank | Hit::Content => Hit::Content,
         painted => painted,
     }
+}
+
+fn tooltip_at(hover: Hit, collapsed: bool, since: Instant) -> Option<Instant> {
+    (collapsed && matches!(hover, Hit::Row(_))).then(|| since + tooltip::DELAY)
+}
+
+fn soonest(deadline: Instant, other: Option<Instant>) -> Instant {
+    other.map_or(deadline, |at| at.min(deadline))
 }
 
 fn side_cursor(hit: Hit) -> CursorIcon {
@@ -245,6 +266,7 @@ fn tab_menu_row(hit: Hit) -> Option<usize> {
 }
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const TAB_SCROLL_EVERY: Duration = Duration::from_millis(150);
 
 fn is_double_click(last: Option<(Instant, usize)>, now: Instant, row: usize) -> bool {
     last.is_some_and(|(at, on)| on == row && now.duration_since(at) < DOUBLE_CLICK)
@@ -422,7 +444,10 @@ struct App {
     sidebar: Sidebar,
     side: Geometry,
     side_hover: Hit,
+    side_hover_at: Instant,
+    tip_shown: bool,
     side_glyphs: sidebar::Glyphs,
+    logos: logo::Logos,
     resizing_sidebar: bool,
     home: Option<PathBuf>,
     mods: Mods,
@@ -446,6 +471,9 @@ struct App {
     last_click: Option<(Instant, usize, usize)>,
     click_streak: u8,
     side_click: Option<(Instant, usize)>,
+    tab_drag: Option<layout::tabs::Drag>,
+    tab_scrolled: Instant,
+    right_cancelled: bool,
     focused: bool,
     blink: Option<Duration>,
     blink_on: bool,
@@ -484,6 +512,24 @@ fn side_metrics(renderer: &Renderer) -> Metrics {
         cell_h: cell_h as f32,
         edge_hit: DIVIDER_HIT,
     }
+}
+
+/// What is painted and where a release lands come from one call, so the line
+/// can never point at a place the drop does not go.
+fn drag_view(
+    side: &Geometry,
+    drag: &layout::tabs::Drag,
+    from: usize,
+    y: f32,
+) -> Option<(sidebar::Drag, Option<usize>)> {
+    let row = side.floating(drag.top(y))?;
+    let landing = side.landing(from, y);
+    let shown = sidebar::Drag {
+        tab: from,
+        row,
+        line: landing.map(|(_, line)| line),
+    };
+    Some((shown, landing.map(|(index, _)| index)))
 }
 
 /// A file that exists is not a font, so both the read and the parse fall back.
@@ -526,8 +572,7 @@ impl App {
         let close_glyph = pick(&CLOSE_GLYPHS, 'x');
         let focus_glyph = pick(&FOCUS_GLYPHS, '|');
 
-        let side_glyphs =
-            sidebar::Glyphs::pick(|c| renderer.has_glyph(c), close_glyph, focus_glyph);
+        let side_glyphs = sidebar::Glyphs::pick(|c| renderer.has_glyph(c), close_glyph);
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let start = std::env::current_dir().ok().or_else(|| home.clone());
         let tabs = Tabs::new(home.clone());
@@ -554,7 +599,10 @@ impl App {
             sidebar,
             side,
             side_hover: Hit::Content,
+            side_hover_at: Instant::now(),
+            tip_shown: false,
             side_glyphs,
+            logos: logo::Logos::new(config_file::icons_dir(), cfg.tab_icons.clone()),
             resizing_sidebar: false,
             home,
             mods: Mods::default(),
@@ -576,6 +624,9 @@ impl App {
             last_click: None,
             click_streak: 0,
             side_click: None,
+            tab_drag: None,
+            tab_scrolled: Instant::now(),
+            right_cancelled: false,
             focused: true,
             blink: None,
             blink_on: true,
@@ -802,6 +853,13 @@ impl App {
             Hit::Edge => self.resizing_sidebar = true,
             Hit::Row(index) => {
                 let now = Instant::now();
+                // Taken before the switch: past the fold it moves the rows, and
+                // the grab point must come from the row that was pressed.
+                let (x, y) = (self.mouse.0 as f32, self.mouse.1 as f32);
+                let grabbed = self
+                    .tabs
+                    .id_at(index)
+                    .and_then(|id| self.side.grab(id, x, y));
                 if let Some(id) = self.tabs.id_at(index)
                     && self.tabs.activate(&mut self.panes, id)
                 {
@@ -812,6 +870,7 @@ impl App {
                     self.rename_tab();
                 } else {
                     self.side_click = Some((now, index));
+                    self.tab_drag = grabbed;
                 }
             }
             Hit::Close(index) => {
@@ -825,12 +884,118 @@ impl App {
         }
     }
 
+    fn tab_drag_moved(&mut self) -> bool {
+        let at = (self.mouse.0 as f32, self.mouse.1 as f32);
+        let Some(drag) = self.tab_drag.as_mut() else {
+            return false;
+        };
+        let was_moving = drag.is_moving();
+        if !drag.pointer(at.0, at.1) {
+            return false;
+        }
+        if !was_moving {
+            self.end_rename(true);
+            self.set_cursor(CursorIcon::Grabbing);
+        }
+        self.scroll_tab_drag();
+        self.redraw_soon();
+        true
+    }
+
+    /// Returns when the next step is due, so the loop can wake for it: a row
+    /// held still against an end of the list sends no mouse event.
+    fn scroll_tab_drag(&mut self) -> Option<Instant> {
+        let drag = self.tab_drag.filter(layout::tabs::Drag::is_moving)?;
+        // The tab can be closed, or its shell can exit, with the button still
+        // down: nothing is painted then, and this would scroll under nothing.
+        self.tabs.index_of(drag.tab())?;
+        let top = drag.top(self.mouse.1 as f32);
+        let first = self.side.edge_scroll(top, self.tabs.len())?;
+        let now = Instant::now();
+        if now >= self.tab_scrolled + TAB_SCROLL_EVERY {
+            self.side.first = first;
+            self.tab_scrolled = now;
+            self.redraw_soon();
+        }
+        Some(self.tab_scrolled + TAB_SCROLL_EVERY)
+    }
+
+    fn tab_drag_view(&self) -> Option<(sidebar::Drag, Option<usize>)> {
+        let drag = self.tab_drag.filter(layout::tabs::Drag::is_moving)?;
+        let from = self.tabs.index_of(drag.tab())?;
+        drag_view(&self.side, &drag, from, self.mouse.1 as f32)
+    }
+
+    fn drop_tab(&mut self) {
+        let view = self.tab_drag_view();
+        let Some(drag) = self.tab_drag.take().filter(layout::tabs::Drag::is_moving) else {
+            return;
+        };
+        // A press that became a drag is not half of a double click, and the row
+        // it began on may now hold another tab.
+        self.side_click = None;
+        if let Some((_, Some(index))) = view {
+            self.tabs.move_to(drag.tab(), index);
+        }
+        self.settle_tab_drag();
+    }
+
+    fn cancel_tab_drag(&mut self) -> bool {
+        let moving = self.tab_drag.take().is_some_and(|drag| drag.is_moving());
+        if moving {
+            self.side_click = None;
+            self.settle_tab_drag();
+        }
+        moving
+    }
+
+    // The relayout puts back the rows a scroll at the edge moved.
+    fn settle_tab_drag(&mut self) {
+        self.relayout();
+        self.set_cursor(side_cursor(self.side_hit()));
+        self.redraw_soon();
+    }
+
     fn toggle_sidebar(&mut self) {
         self.sidebar.collapsed = !self.sidebar.collapsed;
+        self.side_hover_at = Instant::now();
+        self.tip_shown = false;
         self.state.sidebar_collapsed = Some(self.sidebar.collapsed);
         self.save_state(config_file::Field::SidebarCollapsed);
         self.relayout();
         self.redraw_soon();
+    }
+
+    /// The dwell clock restarts with the target: a tooltip must never be due
+    /// the moment the pointer reaches the next row.
+    fn set_side_hover(&mut self, hit: Hit) -> bool {
+        if self.side_hover == hit {
+            return false;
+        }
+        self.side_hover = hit;
+        self.side_hover_at = Instant::now();
+        self.tip_shown = false;
+        true
+    }
+
+    fn tooltip_tab(&self) -> Option<usize> {
+        match self.side_hover {
+            Hit::Row(tab) if self.tip_shown => Some(tab),
+            _ => None,
+        }
+    }
+
+    fn arm_tooltip(&mut self) -> Option<Instant> {
+        let due = tooltip_at(self.side_hover, self.sidebar.collapsed, self.side_hover_at)?;
+        if self.tip_shown {
+            return None;
+        }
+        if Instant::now() < due {
+            return Some(due);
+        }
+        self.tip_shown = true;
+        self.redraw_soon();
+        None
     }
 
     fn tab_action(&mut self, action: TabKey) {
@@ -878,7 +1043,7 @@ impl App {
             side_metrics(&self.renderer),
         );
         if !self.selecting {
-            self.side_hover = hover_of(self.side_hit());
+            self.set_side_hover(hover_of(self.side_hit()));
         }
         let area = self.content();
         if area.w <= 0.0 || area.h <= 0.0 {
@@ -1034,6 +1199,7 @@ impl App {
         self.preview = None;
         self.selecting = false;
         self.end_sidebar_drag();
+        self.cancel_tab_drag();
         self.set_cursor(CursorIcon::Default);
         // A notice belongs to the session that produced it.
         self.status = None;
@@ -1473,6 +1639,12 @@ impl App {
         let close_glyph = self.close_glyph.to_string();
         let focus_glyph = self.focus_glyph;
         let chrome = config::chrome_colors(&self.cfg.colors);
+        let tab_drag = self.tab_drag_view().map(|(shown, _)| shown);
+        let tip = if tab_drag.is_some() {
+            None
+        } else {
+            self.tooltip_tab()
+        };
 
         let Some(surface) = self.surface.as_mut() else {
             return;
@@ -1551,16 +1723,51 @@ impl App {
                 .outline_area(&mut buffer, w, h, area, DROP_TINT, outline);
         }
 
+        let items = self.tabs.items(&self.panes);
+        let hover = if tab_drag.is_some() {
+            Hit::Content
+        } else {
+            self.side_hover
+        };
         sidebar::draw(
             &mut self.renderer,
             &mut buffer,
             (w, h),
             &self.side,
-            &self.tabs.items(&self.panes),
-            self.side_hover,
+            &items,
+            hover,
             &self.side_glyphs,
             &chrome,
+            &mut self.logos,
         );
+        if let Some(drag) = &tab_drag {
+            sidebar::draw_drag(
+                &mut self.renderer,
+                &mut buffer,
+                (w, h),
+                &self.side,
+                &items,
+                drag,
+                &self.side_glyphs,
+                &chrome,
+                &mut self.logos,
+            );
+        }
+        if let Some(tab) = tip
+            && let Some(item) = items.get(tab)
+        {
+            tooltip::draw(
+                &mut self.renderer,
+                &mut buffer,
+                (w, h),
+                &self.side,
+                tab,
+                item,
+                &self.side_glyphs,
+                &chrome,
+                &mut self.logos,
+            );
+        }
 
         if let Some(open) = self.open.as_ref()
             && let Some(list) = self.themes.as_ref()
@@ -1664,6 +1871,8 @@ impl ApplicationHandler for App {
                     self.preview = None;
                     self.selecting = false;
                     self.end_sidebar_drag();
+                    self.cancel_tab_drag();
+                    self.right_cancelled = false;
                     self.set_cursor(CursorIcon::Default);
                 }
                 self.restart_blink();
@@ -1691,6 +1900,10 @@ impl ApplicationHandler for App {
 
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
+                    return;
+                }
+
+                if event.logical_key == WKey::Named(NamedKey::Escape) && self.cancel_tab_drag() {
                     return;
                 }
 
@@ -1815,6 +2028,10 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                if self.tab_drag_moved() {
+                    return;
+                }
+
                 if self.moving.is_some() {
                     let area = self.content();
                     let current = self.preview.as_ref().map(|p| p.target);
@@ -1861,8 +2078,7 @@ impl ApplicationHandler for App {
                 } else {
                     self.side_hit()
                 };
-                if hover_of(side) != self.side_hover {
-                    self.side_hover = hover_of(side);
+                if self.set_side_hover(hover_of(side)) {
                     self.redraw_soon();
                 }
                 if side != Hit::Content {
@@ -1905,6 +2121,7 @@ impl ApplicationHandler for App {
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    self.cancel_tab_drag();
                     let side = self.side_hit();
                     if side != Hit::Content {
                         self.sidebar_press(side, event_loop);
@@ -1973,6 +2190,7 @@ impl ApplicationHandler for App {
                     self.selecting = false;
                     self.dragging = None;
                     self.end_sidebar_drag();
+                    self.drop_tab();
 
                     if let Some(pane) = self.moving.take() {
                         // The landing slot comes from the target, not from the
@@ -2001,14 +2219,20 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::MouseInput {
-                state: ElementState::Released,
+                state,
                 button: MouseButton::Right,
                 ..
-            } => {
-                if let Some(index) = tab_menu_row(self.side_hit()) {
-                    self.tab_menu(index, event_loop);
+            } => match state {
+                ElementState::Pressed => self.right_cancelled = self.cancel_tab_drag(),
+                ElementState::Released => {
+                    // The click that cancelled a drag must not open the menu too.
+                    if !std::mem::take(&mut self.right_cancelled)
+                        && let Some(index) = tab_menu_row(self.side_hit())
+                    {
+                        self.tab_menu(index, event_loop);
+                    }
                 }
-            }
+            },
 
             WindowEvent::MouseWheel { delta, .. } if self.mods.ctrl => {
                 let up = match delta {
@@ -2044,11 +2268,11 @@ impl ApplicationHandler for App {
                 let dragging = self.dragging.is_some()
                     || self.moving.is_some()
                     || self.selecting
-                    || self.resizing_sidebar;
+                    || self.resizing_sidebar
+                    || self.tab_drag.is_some_and(|drag| drag.is_moving());
                 if !dragging {
                     self.mouse = (-1.0, -1.0);
-                    if self.side_hover != Hit::Content {
-                        self.side_hover = Hit::Content;
+                    if self.set_side_hover(Hit::Content) {
                         self.redraw_soon();
                     }
                 }
@@ -2065,6 +2289,8 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+
+        let tip = self.arm_tooltip();
 
         // A pane in its grace period needs one more visit even if the child has
         // gone quiet, or it would never be reaped.
@@ -2086,10 +2312,18 @@ impl ApplicationHandler for App {
             return;
         }
 
+        if let Some(due) = self.scroll_tab_drag() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(due));
+            return;
+        }
+
         // With no blink nothing is scheduled: the loop sleeps until the next real
         // event, which is what keeps idle CPU at zero.
         let Some(period) = self.blink.filter(|_| self.focused) else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            event_loop.set_control_flow(match tip {
+                Some(at) => ControlFlow::WaitUntil(at),
+                None => ControlFlow::Wait,
+            });
             return;
         };
 
@@ -2099,9 +2333,15 @@ impl ApplicationHandler for App {
             if let Some(w) = self.window.as_ref() {
                 w.request_redraw();
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + period));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(soonest(
+                Instant::now() + period,
+                tip,
+            )));
         } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.blink_since + period));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(soonest(
+                self.blink_since + period,
+                tip,
+            )));
         }
     }
 }
@@ -2112,6 +2352,7 @@ fn main() -> anyhow::Result<()> {
     let mut app = App::new(event_loop.create_proxy())?;
     let out = event_loop.run_app(&mut app);
     config_file::remove_chip();
+    config_file::remove_script();
     out?;
     Ok(())
 }
@@ -2290,6 +2531,46 @@ mod tests {
     }
 
     #[test]
+    fn a_dragged_tab_is_painted_where_it_is_held_and_drops_where_its_line_is() {
+        let metrics = Metrics {
+            cell_w: 10.0,
+            cell_h: 19.0,
+            edge_hit: 8.0,
+        };
+        let window = Rect::new(0.0, 0.0, 1200.0, 700.0);
+        let side = layout::tabs::geometry(window, Sidebar::default(), 4, 0, metrics);
+        let rows = side.rows.clone();
+        assert_eq!(rows[0].h, 46.0, "the offsets below assume this row height");
+        let drag = layout::tabs::Drag::new(7, (50.0, rows[0].y + 10.0), rows[0]);
+
+        let just_past_the_middle_of_row_two = rows[2].y + 28.0;
+        let (shown, index) = drag_view(&side, &drag, 0, just_past_the_middle_of_row_two).unwrap();
+        assert_eq!(shown.tab, 0);
+        assert_eq!(
+            shown.row,
+            Rect::new(rows[0].x, rows[2].y + 18.0, rows[0].w, rows[0].h),
+            "the point it was grabbed by stays under the pointer"
+        );
+        assert_eq!(shown.line, side.slot_line(3));
+        assert!(shown.line.is_some());
+        assert_eq!(index, Some(2), "under row 2, which closes up to 1");
+
+        let (shown, index) = drag_view(&side, &drag, 0, rows[0].y + 15.0).unwrap();
+        assert_eq!(shown.row.y, rows[0].y + 5.0);
+        assert_eq!((shown.line, index), (None, None), "over its own row");
+
+        let (shown, index) = drag_view(&side, &drag, 3, -80.0).unwrap();
+        assert_eq!(shown.tab, 3);
+        assert_eq!(shown.row, rows[0], "held in the list");
+        assert_eq!(shown.line, side.slot_line(0));
+        assert_eq!(index, Some(0));
+
+        let nowhere = Rect::new(0.0, 0.0, 0.0, 0.0);
+        let none = layout::tabs::geometry(nowhere, Sidebar::default(), 4, 0, metrics);
+        assert_eq!(drag_view(&none, &drag, 0, 30.0), None);
+    }
+
+    #[test]
     fn the_tab_shortcuts_map_to_their_actions() {
         for t in ["t", "T"] {
             assert_eq!(tab_key(&ch(t), CTRL_SHIFT), Some(TabKey::New), "{t}");
@@ -2397,6 +2678,43 @@ mod tests {
         for painted in [Hit::Row(2), Hit::Close(2), Hit::NewTab, Hit::Toggle] {
             assert_eq!(hover_of(painted), painted);
         }
+    }
+
+    #[test]
+    fn a_tooltip_is_due_a_dwell_after_the_pointer_settles_on_a_rail_row() {
+        let now = Instant::now();
+        assert_eq!(
+            tooltip_at(Hit::Row(2), true, now),
+            Some(now + tooltip::DELAY)
+        );
+        assert!(
+            tooltip::DELAY >= Duration::from_millis(200),
+            "a tooltip that opens while the pointer crosses the rail is noise"
+        );
+        for elsewhere in [
+            Hit::Content,
+            Hit::Blank,
+            Hit::Edge,
+            Hit::NewTab,
+            Hit::Toggle,
+            Hit::Close(1),
+        ] {
+            assert_eq!(tooltip_at(elsewhere, true, now), None, "{elsewhere:?}");
+        }
+        assert_eq!(
+            tooltip_at(Hit::Row(0), false, now),
+            None,
+            "an expanded row already shows its title and path"
+        );
+
+        let later = now + Duration::from_secs(1);
+        assert_eq!(soonest(later, None), later);
+        assert_eq!(
+            soonest(later, Some(now)),
+            now,
+            "the tooltip wakes it sooner"
+        );
+        assert_eq!(soonest(now, Some(later)), now, "and never delays the blink");
     }
 
     #[test]
@@ -2645,5 +2963,56 @@ mod tests {
             Some(Direction::Down)
         );
         assert_eq!(arrow_direction(&WKey::Named(NamedKey::Enter)), None);
+    }
+    #[test]
+    fn the_prompt_writes_the_script_the_command_line_points_at() {
+        let dir = std::env::temp_dir().join(format!("foothy-test-wiring-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = config::Config {
+            prompt: true,
+            ..Default::default()
+        };
+
+        let arg = prompt_command_in(&cfg, |_| false, &dir).expect("a prompt command");
+        let path = dir.join(config_file::script_file());
+        assert_eq!(
+            arg,
+            prompt::encoded_command(&prompt::bootstrap(&path)),
+            "the command line must carry the bootstrap for the file just written"
+        );
+        let text = std::fs::read_to_string(&path).expect("the script the bootstrap names");
+        assert!(
+            text.contains("__footReadLine"),
+            "the file the bootstrap names must hold the prompt script"
+        );
+        assert!(
+            text.contains(&dir.join(config_file::chip_file()).display().to_string()),
+            "the script must read its colours from the same scratch directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_prompt_the_app_cannot_write_leaves_the_shell_its_own() {
+        let file = std::env::temp_dir().join(format!("foothy-test-no-dir-{}", std::process::id()));
+        std::fs::write(&file, "not a directory").expect("no file");
+        let on = config::Config {
+            prompt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            prompt_command_in(&on, |_| false, &file.join("scratch")),
+            None,
+            "a scratch directory that cannot be created must not reach -EncodedCommand"
+        );
+        let _ = std::fs::remove_file(&file);
+
+        let off = config::Config {
+            prompt: false,
+            ..Default::default()
+        };
+        let unused = std::env::temp_dir().join("foothy-test-prompt-off");
+        assert_eq!(prompt_command_in(&off, |_| false, &unused), None);
+        assert!(!unused.exists(), "prompt=off must not write a script");
     }
 }
