@@ -65,6 +65,12 @@ fn feed_and_reply(term: &mut Terminal, bytes: &[u8], out: &mut impl Write) {
     }
 }
 
+// The shell reports its directory at every prompt, not only when it changes:
+// without this a session write would land on every Enter.
+fn is_elsewhere(recorded: Option<&Path>, reported: &Path) -> bool {
+    recorded != Some(reported)
+}
+
 // The directory is whatever the pane's output claimed. A UNC path is refused:
 // a shell started there would log in to the server the output named.
 fn split_dir(
@@ -128,6 +134,7 @@ pub struct Pump {
     pub read: bool,
     /// The per-turn cap was hit: bytes are waiting and no waker will say so.
     pub more: bool,
+    pub moved: bool,
 }
 
 impl Panes {
@@ -343,6 +350,7 @@ impl Panes {
                 out.read = true;
                 feed_and_reply(&mut pane.term, &read.bytes, pty);
                 if let Some(dir) = pane.term.take_cwd() {
+                    out.moved |= is_elsewhere(pane.cwd.as_deref(), &dir);
                     pane.cwd = Some(dir);
                 }
                 for event in pane.term.drain_events() {
@@ -1259,6 +1267,32 @@ mod tests {
 
         p.focus = 7;
         assert_eq!(p.command(), None, "no such pane");
+    }
+
+    #[test]
+    fn only_a_report_from_a_new_directory_asks_for_a_save() {
+        let here = PathBuf::from(r"C:\here");
+        let there = PathBuf::from(r"C:\there");
+        let mut p = Panes::new(19, 10);
+        let (pane, wire) = wired(1);
+        p.panes.insert(0, pane);
+
+        wire.say(&report(&here));
+        assert!(
+            p.pump(Instant::now()).moved,
+            "the first directory a pane reports is new"
+        );
+        assert_eq!(p.panes[&0].cwd, Some(here.clone()));
+
+        wire.say(&report(&here));
+        assert!(
+            !p.pump(Instant::now()).moved,
+            "the same directory is reported at every prompt and must not be a save point"
+        );
+
+        wire.say(&report(&there));
+        assert!(p.pump(Instant::now()).moved, "a real move is a save point");
+        assert_eq!(p.panes[&0].cwd, Some(there));
     }
 
     #[test]
