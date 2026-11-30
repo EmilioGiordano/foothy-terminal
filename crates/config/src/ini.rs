@@ -231,6 +231,13 @@ fn colors_key(out: &mut Partial, variant: Variant, key: &str, value: &str) -> Re
         "background" => c.background = Some(color(value)?),
         "selection-foreground" => c.selection_foreground = Some(color(value)?),
         "selection-background" => c.selection_background = Some(color(value)?),
+        "sidebar-background" => c.chrome.sidebar_background = Some(color(value)?),
+        "sidebar-text" => c.chrome.sidebar_text = Some(color(value)?),
+        "sidebar-muted" => c.chrome.sidebar_muted = Some(color(value)?),
+        "sidebar-accent" => c.chrome.sidebar_accent = Some(color(value)?),
+        "sidebar-active" => c.chrome.sidebar_active = Some(color(value)?),
+        "header-focused" => c.chrome.header_focused = Some(color(value)?),
+        "header-idle" => c.chrome.header_idle = Some(color(value)?),
         "cursor" => {
             let (text, cursor) = two_colors(value)?;
             c.cursor = Some(CursorColors { text, cursor })
