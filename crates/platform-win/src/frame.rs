@@ -221,23 +221,32 @@ mod tests {
 
         let font = std::fs::read(crate::FONT_PATH).expect("the system font");
         let renderer = Renderer::new(&font, 16.0, &config::default_palette()).unwrap();
-        let mut buf = vec![SENTINEL; WIN.0 * WIN.1];
-        dividers(&renderer, &mut buf, WIN, &found, P.divider);
 
         let mut expected = 0;
         for d in &found {
+            let mut one = vec![SENTINEL; WIN.0 * WIN.1];
+            dividers(&renderer, &mut one, WIN, std::slice::from_ref(d), P.divider);
             let mid = (
                 (d.rect.x + d.rect.w / 2.0).round() as usize,
                 (d.rect.y + d.rect.h / 2.0).round() as usize,
             );
-            assert_eq!(buf[mid.1 * WIN.0 + mid.0], P.divider, "{d:?}");
-            expected += match d.orientation {
+            assert_eq!(one[mid.1 * WIN.0 + mid.0], P.divider, "{d:?}");
+            let line = match d.orientation {
                 Orientation::Horizontal => d.rect.h.round() as usize * DIVIDER_DRAW,
                 Orientation::Vertical => d.rect.w.round() as usize * DIVIDER_DRAW,
             };
+            let painted = one.iter().filter(|p| **p != SENTINEL).count();
+            assert_eq!(painted, line, "{d:?} is a line, not the whole hit area");
+            assert_eq!(one.iter().filter(|p| **p == P.divider).count(), painted);
+            expected += line;
         }
+
+        // The two lines are perpendicular, so they cross on one pixel, which is
+        // painted once: summing their lengths counts it twice.
+        let mut buf = vec![SENTINEL; WIN.0 * WIN.1];
+        dividers(&renderer, &mut buf, WIN, &found, P.divider);
         let painted = buf.iter().filter(|p| **p != SENTINEL).count();
-        assert_eq!(painted, expected);
-        assert_eq!(buf.iter().filter(|p| **p == P.divider).count(), expected);
+        assert_eq!(painted, expected - 1);
+        assert_eq!(buf.iter().filter(|p| **p == P.divider).count(), painted);
     }
 }
