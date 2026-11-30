@@ -24,7 +24,6 @@ const COLLAPSE_KEYS: &str = "Ctrl+Shift+B";
 const KEYS_GAP: usize = 2;
 const RAIL_NAME: usize = 8;
 
-/// Claude's own, the only icon that does not follow the sidebar's ink.
 pub const CLAUDE_MARK: u32 = 0x00d9_7757;
 
 pub struct Item<'a> {
@@ -169,7 +168,6 @@ impl Canvas<'_> {
         );
     }
 
-    /// Centred on what is actually drawn, not on the room it was given.
     fn centred(&mut self, r: Rect, text: &str, fg: u32, bg: u32) {
         let cols = self.cols(r.w).min(RAIL_NAME);
         let shown = fit(text, cols, self.glyphs.ellipsis);
@@ -298,8 +296,6 @@ impl Canvas<'_> {
     }
 }
 
-/// The monogram goes inside the dashed box, which is why it is drawn smaller
-/// than a cell rather than with `draw_text`.
 pub fn draw_icon(
     renderer: &mut Renderer,
     buf: &mut [u32],

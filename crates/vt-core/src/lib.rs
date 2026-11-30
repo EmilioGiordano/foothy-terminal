@@ -139,8 +139,6 @@ impl Terminal {
         self.osc.marks().last_exit
     }
 
-    /// The command the shell said it was starting, while it runs. A shell that
-    /// never says leaves this `None` and the state marks still work.
     pub fn command_name(&self) -> Option<&str> {
         self.osc.marks().command.as_deref()
     }
