@@ -11,6 +11,7 @@ enum Section {
     Main,
     Dark,
     Light,
+    TabIcons,
     Other,
 }
 
@@ -34,6 +35,7 @@ pub fn parse(text: &str) -> (Partial, Vec<Problem>) {
                         "main" => Section::Main,
                         "colors-dark" | "colors" => Section::Dark,
                         "colors-light" | "colors2" => Section::Light,
+                        "tab-icons" => Section::TabIcons,
                         _ => Section::Other,
                     }
                 }
@@ -71,6 +73,7 @@ pub fn parse(text: &str) -> (Partial, Vec<Problem>) {
             Section::Main => main_key(&mut out, key, value),
             Section::Dark => colors_key(&mut out, Variant::Dark, key, value),
             Section::Light => colors_key(&mut out, Variant::Light, key, value),
+            Section::TabIcons => tab_icon_key(&mut out, key, value),
             Section::Other => Ok(()),
         };
         if let Err(message) = result {
@@ -200,6 +203,16 @@ fn main_key(out: &mut Partial, key: &str, value: &str) -> Result<(), String> {
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// The key is a command name, folded the way the icon ladder matches one.
+fn tab_icon_key(out: &mut Partial, key: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("tab icon '{key}' has no file"));
+    }
+    out.tab_icons
+        .insert(key.to_ascii_lowercase(), value.to_string());
     Ok(())
 }
 

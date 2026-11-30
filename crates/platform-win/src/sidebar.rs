@@ -1,7 +1,11 @@
 use layout::Rect;
-use layout::tabs::{Geometry, Hit, INSET};
+use layout::icon::{Icon, Place};
+use layout::tabs::{DOT, Geometry, Hit, ICON_GAP, INSET, RAIL_BAR};
 use render::Renderer;
+use render::icons::Mask;
+use render::image::Rgba;
 
+use crate::logo::Logos;
 use crate::{CLOSE_HOVER, DIVIDER_COLOR};
 
 pub const BACKGROUND: u32 = 0x001a_2f38;
@@ -15,13 +19,14 @@ pub const BUTTON_TEXT: u32 = 0x00a9_c3cc;
 
 const DASH: usize = 4;
 const DASH_GAP: usize = 3;
-const DOT: usize = 6;
-const RAIL_BAR: f32 = 2.0;
 const NEW_TAB: &str = "New tab";
 const NEW_TAB_KEYS: &str = "Ctrl+Shift+T";
 const COLLAPSE: &str = "Collapse";
 const COLLAPSE_KEYS: &str = "Ctrl+Shift+B";
 const KEYS_GAP: usize = 2;
+const RAIL_NAME: usize = 8;
+
+pub const CLAUDE_MARK: u32 = 0x00d9_7757;
 
 pub struct Item<'a> {
     pub title: &'a str,
@@ -29,19 +34,39 @@ pub struct Item<'a> {
     pub active: bool,
     pub activity: bool,
     pub cursor: Option<usize>,
+    pub icon: Icon,
+    pub command: Option<&'a str>,
+}
+
+pub fn icon_color(icon: Icon, active: bool) -> u32 {
+    match icon {
+        Icon::Claude => CLAUDE_MARK,
+        _ if active => TITLE_ACTIVE,
+        _ => TITLE,
+    }
+}
+
+pub fn mask(icon: Icon) -> Mask {
+    match icon {
+        Icon::Claude => Mask::Claude,
+        Icon::Agent(_) => Mask::Agent,
+        Icon::Command => Mask::Command,
+        Icon::Place(Place::Repo) => Mask::Repo,
+        Icon::Place(Place::Home) => Mask::Home,
+        Icon::Place(Place::Folder) => Mask::Folder,
+    }
 }
 
 /// Picked at runtime: a font without the glyph draws tofu instead.
 pub struct Glyphs {
     pub close: char,
-    pub focus: char,
     pub ellipsis: char,
     pub collapse: char,
     pub expand: char,
 }
 
 impl Glyphs {
-    pub fn pick(has: impl Fn(char) -> bool, close: char, focus: char) -> Self {
+    pub fn pick(has: impl Fn(char) -> bool, close: char) -> Self {
         let first = |candidates: [char; 2]| {
             if has(candidates[0]) {
                 candidates[0]
@@ -51,7 +76,6 @@ impl Glyphs {
         };
         Self {
             close,
-            focus,
             ellipsis: first(['…', '.']),
             collapse: first(['«', '<']),
             expand: first(['»', '>']),
@@ -75,10 +99,6 @@ fn first_shown(cursor: usize, cols: usize) -> usize {
     (cursor + 1).saturating_sub(cols)
 }
 
-pub fn initials(title: &str, cols: usize) -> String {
-    title.chars().take(cols.min(2)).collect()
-}
-
 fn px(v: f32) -> usize {
     v.round().max(0.0) as usize
 }
@@ -91,6 +111,7 @@ struct Canvas<'a> {
     cw: f32,
     ch: f32,
     glyphs: &'a Glyphs,
+    logos: &'a mut Logos,
 }
 
 impl Canvas<'_> {
@@ -125,21 +146,39 @@ impl Canvas<'_> {
         self.text(x, y, self.cw, glyph.encode_utf8(&mut one), fg, bg);
     }
 
-    fn centred(&mut self, r: Rect, text: &str, fg: u32, bg: u32) {
-        let wide = text.chars().count() as f32 * self.cw;
-        let x = r.x + ((r.w - wide) / 2.0).max(0.0);
-        let y = r.y + ((r.h - self.ch) / 2.0).max(0.0);
-        self.text(x, y, r.w, text, fg, bg);
-    }
-
-    fn dot(&mut self, x: f32, y: f32) {
-        let (x, y) = (px(x), px(y));
+    fn dot(&mut self, r: Rect) {
+        let (x, y, side) = (px(r.x), px(r.y), px(r.w));
         let mut fill = |area| {
             self.renderer
                 .fill_area(self.buf, self.w, self.h, area, ACCENT)
         };
-        fill((x + 1, y, DOT - 2, DOT));
-        fill((x, y + 1, DOT, DOT - 2));
+        fill((x + 1, y, side - 2, side));
+        fill((x, y + 1, side, side - 2));
+    }
+
+    /// `bg` is the row's own background: the mask is antialiased against it,
+    /// and a hovered row blended against the plain one shows a dark halo.
+    fn icon(&mut self, r: Rect, item: &Item, bg: u32) {
+        let area = (px(r.x), px(r.y), px(r.w), px(r.h));
+        let logo = self.logos.get(item.command, area.2, area.3);
+        draw_icon(
+            self.renderer,
+            self.buf,
+            (self.w, self.h),
+            area,
+            item.icon,
+            icon_color(item.icon, item.active),
+            bg,
+            logo.as_deref(),
+        );
+    }
+
+    fn centred(&mut self, r: Rect, text: &str, fg: u32, bg: u32) {
+        let cols = self.cols(r.w).min(RAIL_NAME);
+        let shown = fit(text, cols, self.glyphs.ellipsis);
+        let width = shown.chars().count() as f32 * self.cw;
+        let x = r.x + ((r.w - width) / 2.0).max(0.0);
+        self.text(x, r.y, width, &shown, fg, bg);
     }
 
     fn dashed(&mut self, r: Rect, color: u32) {
@@ -168,22 +207,22 @@ impl Canvas<'_> {
         let hovered = close_hovered || hover == Hit::Row(tab);
         let bg = row_background(item, hovered);
         self.fill(row, bg);
-
-        let y = row.y + INSET;
         if item.active {
-            self.glyph(row.x, y, self.glyphs.focus, ACCENT, bg);
-        } else if item.activity {
-            let slack = |cell: f32| ((cell - DOT as f32) / 2.0).max(0.0);
-            self.dot(row.x + slack(self.cw), y + slack(self.ch));
+            self.fill(Rect::new(row.x, row.y, RAIL_BAR, row.h), ACCENT);
         }
+        self.icon(geo.icon(row), item, bg);
 
-        let text_x = row.x + self.cw + 2.0;
-        let right = row.x + row.w - INSET;
+        let title = geo.title(row);
+        let (text_x, y) = (title.x, title.y);
         let close = geo.close(row);
         let shows_close = geo.closable && (item.active || hovered);
-        let title_end = if shows_close { close.x } else { right };
+        let title_end = if shows_close {
+            close.x
+        } else {
+            title.x + title.w
+        };
         let title_fg = if item.active { TITLE_ACTIVE } else { TITLE };
-        let title_w = title_end - text_x;
+        let title_w = (title_end - text_x).max(0.0);
         match item.cursor {
             None => self.text(text_x, y, title_w, item.title, title_fg, bg),
             Some(cursor) => {
@@ -198,7 +237,18 @@ impl Canvas<'_> {
                 }
             }
         }
-        self.text(text_x, y + self.ch, right - text_x, item.path, MUTED, bg);
+
+        let path = geo.path(row);
+        let shows_dot = item.activity && !item.active;
+        let path_w = if shows_dot {
+            (path.w - DOT - ICON_GAP).max(0.0)
+        } else {
+            path.w
+        };
+        self.text(path.x, path.y, path_w, item.path, MUTED, bg);
+        if shows_dot {
+            self.dot(geo.dot(row));
+        }
 
         if shows_close {
             let (fg, back) = if close_hovered {
@@ -212,25 +262,34 @@ impl Canvas<'_> {
         }
     }
 
-    fn square(&mut self, square: Rect, item: &Item, hovered: bool) {
+    fn mini(&mut self, geo: &Geometry, row: Rect, item: &Item, hovered: bool) {
         let bg = row_background(item, hovered);
-        self.fill(square, bg);
+        self.fill(row, bg);
         if item.active {
-            self.fill(Rect::new(square.x, square.y, RAIL_BAR, square.h), ACCENT);
+            self.fill(Rect::new(row.x, row.y, RAIL_BAR, row.h), ACCENT);
+        }
+        self.icon(geo.icon(row), item, bg);
+        if item.activity && !item.active {
+            self.dot(geo.dot(row));
         }
         let fg = if item.active { TITLE_ACTIVE } else { TITLE };
-        let shown = initials(item.title, self.cols(square.w));
-        self.centred(square, &shown, fg, bg);
-        if !item.active && item.activity {
-            self.dot(square.x + square.w - DOT as f32 - 3.0, square.y + 3.0);
-        }
+        let source = if item.title.is_empty() {
+            item.path
+        } else {
+            item.title
+        };
+        self.centred(geo.title(row), source, fg, bg);
     }
 
-    fn button(&mut self, r: Rect, label: &str, keys: &str, fg: u32, hovered: bool) {
+    fn button(&mut self, r: Rect, label: &str, keys: &str, fg: u32, hovered: bool, narrow: bool) {
         let bg = if hovered { ROW_HOVER } else { BACKGROUND };
         self.fill(r, bg);
-        let x = r.x + self.cw;
         let y = r.y + INSET;
+        if narrow {
+            self.centred(Rect::new(r.x, y, r.w, self.ch), label, fg, bg);
+            return;
+        }
+        let x = r.x + self.cw;
         let width = r.w - 2.0 * self.cw;
         self.text(x, y, width, label, fg, bg);
 
@@ -240,6 +299,36 @@ impl Canvas<'_> {
             self.text(x + width - keys_w, y, keys_w, keys, MUTED, bg);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_icon(
+    renderer: &mut Renderer,
+    buf: &mut [u32],
+    win: (usize, usize),
+    area: (usize, usize, usize, usize),
+    icon: Icon,
+    fg: u32,
+    bg: u32,
+    logo: Option<&Rgba>,
+) {
+    if let Some(logo) = logo {
+        render::image::draw(buf, win.0, win.1, area, logo, bg);
+        return;
+    }
+    renderer.draw_mask(buf, win.0, win.1, area, mask(icon), fg, bg);
+    let Icon::Agent(monogram) = icon else {
+        return;
+    };
+    let pad = (area.3 / 4).max(2);
+    let inner = (
+        area.0 + pad,
+        area.1 + pad,
+        area.2.saturating_sub(2 * pad),
+        area.3.saturating_sub(2 * pad),
+    );
+    let text: String = monogram.iter().collect();
+    renderer.draw_fitted(buf, win.0, win.1, inner, &text, fg, bg);
 }
 
 fn row_background(item: &Item, hovered: bool) -> u32 {
@@ -252,6 +341,7 @@ fn row_background(item: &Item, hovered: bool) -> u32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     renderer: &mut Renderer,
     buf: &mut [u32],
@@ -260,6 +350,7 @@ pub fn draw(
     items: &[Item],
     hover: Hit,
     glyphs: &Glyphs,
+    logos: &mut Logos,
 ) {
     let (cw, ch) = renderer.cell_size();
     let mut c = Canvas {
@@ -270,6 +361,7 @@ pub fn draw(
         cw: cw as f32,
         ch: ch as f32,
         glyphs,
+        logos,
     };
     c.fill(geo.sidebar, BACKGROUND);
 
@@ -278,7 +370,7 @@ pub fn draw(
             continue;
         };
         if geo.collapsed {
-            c.square(row, item, hover == Hit::Row(tab));
+            c.mini(geo, row, item, hover == Hit::Row(tab));
         } else {
             c.row(geo, row, item, hover, tab);
         }
@@ -286,20 +378,26 @@ pub fn draw(
 
     let on_new_tab = hover == Hit::NewTab;
     let on_toggle = hover == Hit::Toggle;
-    if geo.collapsed {
-        let bg = if on_new_tab { ROW_HOVER } else { BACKGROUND };
-        c.fill(geo.new_tab, bg);
-        c.centred(geo.new_tab, "+", BUTTON_TEXT, bg);
-        let bg = if on_toggle { ROW_HOVER } else { BACKGROUND };
-        c.fill(geo.toggle, bg);
-        let mut one = [0u8; 4];
-        c.centred(geo.toggle, glyphs.expand.encode_utf8(&mut one), MUTED, bg);
+    let rail = geo.collapsed;
+    let label = if rail {
+        "+".to_string()
     } else {
-        let label = format!("+ {NEW_TAB}");
-        c.button(geo.new_tab, &label, NEW_TAB_KEYS, BUTTON_TEXT, on_new_tab);
-        let label = format!("{} {COLLAPSE}", glyphs.collapse);
-        c.button(geo.toggle, &label, COLLAPSE_KEYS, MUTED, on_toggle);
-    }
+        format!("+ {NEW_TAB}")
+    };
+    c.button(
+        geo.new_tab,
+        &label,
+        NEW_TAB_KEYS,
+        BUTTON_TEXT,
+        on_new_tab,
+        rail,
+    );
+    let label = if rail {
+        glyphs.expand.to_string()
+    } else {
+        format!("{} {COLLAPSE}", glyphs.collapse)
+    };
+    c.button(geo.toggle, &label, COLLAPSE_KEYS, MUTED, on_toggle, rail);
     c.dashed(geo.new_tab, DIVIDER_COLOR);
 
     if geo.sidebar.w >= 1.0 {
@@ -322,6 +420,7 @@ pub struct Drag {
 
 /// Painted over a finished `draw`. The line goes last: the lifted row hangs
 /// over the gap it points at.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_drag(
     renderer: &mut Renderer,
     buf: &mut [u32],
@@ -330,6 +429,7 @@ pub fn draw_drag(
     items: &[Item],
     drag: &Drag,
     glyphs: &Glyphs,
+    logos: &mut Logos,
 ) {
     let Some(item) = items.get(drag.tab) else {
         return;
@@ -343,12 +443,13 @@ pub fn draw_drag(
         cw: cw as f32,
         ch: ch as f32,
         glyphs,
+        logos,
     };
     if let Some(home) = geo.row(drag.tab) {
         c.fill(home, BACKGROUND);
     }
     if geo.collapsed {
-        c.square(drag.row, item, true);
+        c.mini(geo, drag.row, item, true);
     } else {
         c.row(geo, drag.row, item, Hit::Row(drag.tab), drag.tab);
     }
@@ -388,18 +489,16 @@ mod tests {
             n
         }
 
-        fn marker_cell(&self, row: Rect) -> Rect {
-            Rect::new(row.x, row.y + INSET, self.cell.0, self.cell.1)
-        }
-
         fn title_line(&self, row: Rect) -> Rect {
-            let x = row.x + self.cell.0 + 2.0;
-            Rect::new(x, row.y + INSET, row.x + row.w - x, self.cell.1)
+            self.geo.title(row)
         }
 
         fn path_line(&self, row: Rect) -> Rect {
-            let title = self.title_line(row);
-            Rect::new(title.x, title.y + self.cell.1, title.w, self.cell.1)
+            self.geo.path(row)
+        }
+
+        fn icon_cell(&self, row: Rect) -> Rect {
+            self.geo.icon(row)
         }
 
         fn bare(&self, row: Rect) -> u32 {
@@ -456,14 +555,56 @@ mod tests {
         (cw as f32, ch as f32)
     }
 
+    fn metrics(font_px: f32) -> Metrics {
+        let (cell_w, cell_h) = cell(font_px);
+        Metrics {
+            cell_w,
+            cell_h,
+            edge_hit: 8.0,
+        }
+    }
+
     /// A width whose text area ends just short of one more column, so text
     /// that ignored the inset would gain a cell and show it.
-    fn tight(cell_w: f32) -> Sidebar {
-        let taken = 2.0 * layout::tabs::PAD_X + layout::tabs::BORDER + INSET + 2.0 + cell_w;
+    fn tight(font_px: f32) -> Sidebar {
+        let m = metrics(font_px);
+        let window = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
+        let short = |width: &f32| {
+            let sidebar = Sidebar {
+                width: *width,
+                collapsed: false,
+            };
+            let g = geometry(window, sidebar, 2, 0, m);
+            g.title(g.rows[0]).w % m.cell_w >= m.cell_w - 3.0
+        };
         let width = (200..=380)
             .map(|w| w as f32)
-            .find(|w| (w - taken) % cell_w >= cell_w - 3.0)
+            .find(short)
             .expect("a width that leaves the last column short");
+        Sidebar {
+            width,
+            collapsed: false,
+        }
+    }
+
+    /// A width where the room the dot needs costs the path a whole column.
+    fn dot_sized(font_px: f32) -> Sidebar {
+        let m = metrics(font_px);
+        let window = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
+        let cols = |w: f32| (w / m.cell_w).floor();
+        let bites = |width: &f32| {
+            let sidebar = Sidebar {
+                width: *width,
+                collapsed: false,
+            };
+            let g = geometry(window, sidebar, 2, 0, m);
+            let w = g.path(g.rows[0]).w;
+            cols(w) > cols(w - DOT - ICON_GAP)
+        };
+        let width = (160..=380)
+            .map(|w| w as f32)
+            .find(bites)
+            .expect("a width the dot costs a column");
         Sidebar {
             width,
             collapsed: false,
@@ -477,6 +618,8 @@ mod tests {
             active,
             activity,
             cursor: None,
+            icon: Icon::Place(Place::Folder),
+            command: None,
         }
     }
 
@@ -493,6 +636,17 @@ mod tests {
     }
 
     fn shoot_in(window: Rect, font_px: f32, sidebar: Sidebar, items: &[Item], hover: Hit) -> Shot {
+        shoot_logos(window, font_px, sidebar, items, hover, &mut Logos::none())
+    }
+
+    fn shoot_logos(
+        window: Rect,
+        font_px: f32,
+        sidebar: Sidebar,
+        items: &[Item],
+        hover: Hit,
+        logos: &mut Logos,
+    ) -> Shot {
         let font = std::fs::read(crate::FONT_PATH).expect("the system font");
         let mut renderer = Renderer::new(&font, font_px, &config::default_palette()).unwrap();
         let (cw, ch) = renderer.cell_size();
@@ -503,9 +657,18 @@ mod tests {
         };
         let active = items.iter().position(|i| i.active).unwrap_or(0);
         let geo = geometry(window, sidebar, items.len(), active, metrics);
-        let glyphs = Glyphs::pick(|c| renderer.has_glyph(c), 'x', '|');
+        let glyphs = Glyphs::pick(|c| renderer.has_glyph(c), 'x');
         let mut buf = vec![SENTINEL; WIN.0 * WIN.1];
-        draw(&mut renderer, &mut buf, WIN, &geo, items, hover, &glyphs);
+        draw(
+            &mut renderer,
+            &mut buf,
+            WIN,
+            &geo,
+            items,
+            hover,
+            &glyphs,
+            logos,
+        );
         Shot {
             buf,
             geo,
@@ -529,13 +692,170 @@ mod tests {
 
     #[test]
     fn a_glyph_the_font_lacks_is_replaced_by_its_ascii_stand_in() {
-        let all = Glyphs::pick(|_| true, 'x', '|');
+        let all = Glyphs::pick(|_| true, 'x');
         assert_eq!((all.ellipsis, all.collapse, all.expand), ('…', '«', '»'));
-        assert_eq!((all.close, all.focus), ('x', '|'));
-        let ascii = Glyphs::pick(|c| c.is_ascii(), 'x', '|');
+        assert_eq!(all.close, 'x');
+        let ascii = Glyphs::pick(|c| c.is_ascii(), 'x');
         assert_eq!(
             (ascii.ellipsis, ascii.collapse, ascii.expand),
             ('.', '<', '>')
+        );
+    }
+
+    const ICONS: [Icon; 6] = [
+        Icon::Claude,
+        Icon::Agent(['C', 'x']),
+        Icon::Command,
+        Icon::Place(Place::Repo),
+        Icon::Place(Place::Home),
+        Icon::Place(Place::Folder),
+    ];
+
+    #[test]
+    fn every_icon_has_a_mask_of_its_own_and_claude_alone_has_a_colour() {
+        let mut masks = ICONS.map(mask).to_vec();
+        masks.dedup();
+        assert_eq!(
+            masks.len(),
+            ICONS.len(),
+            "two icons share a mask: {masks:?}"
+        );
+
+        assert_eq!(icon_color(Icon::Claude, false), CLAUDE_MARK);
+        assert_eq!(icon_color(Icon::Claude, true), CLAUDE_MARK);
+        for icon in ICONS.into_iter().filter(|i| *i != Icon::Claude) {
+            assert_eq!(icon_color(icon, true), TITLE_ACTIVE, "{icon:?}");
+            assert_eq!(icon_color(icon, false), TITLE, "{icon:?}");
+        }
+    }
+
+    #[test]
+    fn a_rail_row_paints_a_different_icon_for_every_rule_of_the_ladder() {
+        let items = ICONS.map(|icon| Item {
+            icon,
+            ..item("HH", false, false)
+        });
+        let s = shoot(20.0, rail(), &items, Hit::Content);
+        let drawn: Vec<Vec<u32>> = (0..ICONS.len())
+            .map(|i| s.pixels(s.icon_cell(s.geo.rows[i])))
+            .collect();
+        for (i, icon) in ICONS.iter().enumerate() {
+            let cell = s.icon_cell(s.geo.rows[i]);
+            assert!(
+                s.count(cell, |p| p != BACKGROUND) > 8,
+                "almost nothing drawn for {icon:?}"
+            );
+            for (j, other) in ICONS.iter().enumerate().skip(i + 1) {
+                assert_ne!(
+                    drawn[i], drawn[j],
+                    "{icon:?} and {other:?} are drawn the same"
+                );
+            }
+        }
+        let claude = s.icon_cell(s.geo.rows[0]);
+        assert!(
+            s.count(claude, |p| p == CLAUDE_MARK) > 0,
+            "the Claude mark lost its own colour"
+        );
+        assert_eq!(
+            s.count(s.icon_cell(s.geo.rows[2]), |p| p == CLAUDE_MARK),
+            0,
+            "another icon took the brand colour"
+        );
+    }
+
+    fn with_logo(tag: &str, pixel: [u8; 4]) -> Logos {
+        use crate::logo::tests::{rgba_png, scratch, write};
+        let dir = scratch(tag);
+        write(&dir, "codex.png", &rgba_png(64, pixel));
+        Logos::new(Some(dir), std::collections::BTreeMap::new())
+    }
+
+    fn running<'a>(icon: Icon) -> Item<'a> {
+        Item {
+            icon,
+            command: Some("codex --flag"),
+            ..item("HH", false, false)
+        }
+    }
+
+    #[test]
+    fn a_user_logo_replaces_whatever_the_ladder_picked() {
+        const GREEN: u32 = 0x0000_ff00;
+        let mut logos = with_logo("sidebar-replace", [0, 255, 0, 255]);
+        let items = [
+            running(Icon::Claude),
+            running(Icon::Command),
+            running(Icon::Agent(['C', 'x'])),
+        ];
+        let window = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
+        let s = shoot_logos(window, 20.0, rail(), &items, Hit::Content, &mut logos);
+        for i in 0..items.len() {
+            let cell = s.icon_cell(s.geo.rows[i]);
+            assert!(s.count(cell, |p| p == GREEN) > 8, "row {i} has no logo");
+            assert_eq!(
+                s.count(cell, |p| p != BACKGROUND && p != GREEN),
+                0,
+                "row {i} keeps ink of the built-in icon"
+            );
+        }
+    }
+
+    #[test]
+    fn a_translucent_logo_blends_against_the_row_it_sits_on() {
+        let mut logos = with_logo("sidebar-halo", [255, 255, 255, 128]);
+        let items = [running(Icon::Command)];
+        let window = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
+        let over = |bg: u32| -> u32 {
+            let mix = |shift: u32| {
+                let b = (bg >> shift) & 0xff;
+                (b + (0xff - b) * 128 / 255) << shift
+            };
+            mix(16) | mix(8) | mix(0)
+        };
+        let hovered = shoot_logos(window, 20.0, rail(), &items, Hit::Row(0), &mut logos);
+        let idle = shoot_logos(window, 20.0, rail(), &items, Hit::Content, &mut logos);
+        let cell = hovered.icon_cell(hovered.geo.rows[0]);
+        assert!(hovered.count(cell, |p| p == over(ROW_HOVER)) > 8);
+        assert_eq!(
+            hovered.count(cell, |p| p == over(BACKGROUND)),
+            0,
+            "blended against the wrong background: that is the dark halo"
+        );
+        assert!(idle.count(cell, |p| p == over(BACKGROUND)) > 8);
+    }
+
+    #[test]
+    fn an_agent_with_no_logo_shows_its_monogram_inside_the_dashed_box() {
+        // Only the first row is drawn, and nothing is painted to its right:
+        // what is left in the icon cell is the box and the letters.
+        let items = [Item {
+            icon: Icon::Agent(['C', 'x']),
+            ..item("HH", false, false)
+        }];
+        let with = shoot(20.0, rail(), &items, Hit::Content);
+        let plain = shoot(
+            20.0,
+            rail(),
+            &[Item {
+                icon: Icon::Command,
+                ..item("HH", false, false)
+            }],
+            Hit::Content,
+        );
+        let cell = with.icon_cell(with.geo.rows[0]);
+        let box_only = plain.icon_cell(plain.geo.rows[0]);
+        assert_ne!(with.pixels(cell), plain.pixels(box_only));
+
+        let middle = Rect::new(
+            cell.x + cell.w / 4.0,
+            cell.y + cell.h / 4.0,
+            cell.w / 2.0,
+            cell.h / 2.0,
+        );
+        assert!(
+            with.count(middle, |p| p != BACKGROUND) > 4,
+            "the middle of the box is empty, so there is no monogram"
         );
     }
 
@@ -564,21 +884,23 @@ mod tests {
     }
 
     #[test]
-    fn only_the_active_row_is_highlighted_and_carries_the_focus_marker() {
+    fn only_the_active_row_is_highlighted_and_carries_the_accent_bar() {
         let items = [item("HH", false, false), item("HH", true, false)];
         let s = shoot(32.0, wide(), &items, Hit::Content);
         let (idle, active) = (s.geo.rows[0], s.geo.rows[1]);
+        let bar = |row: Rect| Rect::new(row.x, row.y, RAIL_BAR, row.h);
 
         assert_eq!(s.bare(active), ROW_ACTIVE);
         assert_eq!(s.bare(idle), BACKGROUND);
-        assert!(
-            s.count(s.marker_cell(active), |p| p == ACCENT) > 0,
-            "the active row has no focus marker"
+        assert_eq!(
+            s.count(bar(active), |p| p == ACCENT),
+            px(RAIL_BAR) * px(active.h),
+            "the active row has no bar"
         );
         assert_eq!(
-            s.count(s.marker_cell(idle), |p| p != BACKGROUND),
+            s.count(bar(idle), |p| p != BACKGROUND),
             0,
-            "an idle row drew something in the marker cell"
+            "an idle row drew a bar"
         );
     }
 
@@ -592,6 +914,21 @@ mod tests {
         let on_active = shoot(32.0, wide(), &items, Hit::Row(1));
         assert_eq!(on_active.bare(on_active.geo.rows[1]), ROW_ACTIVE);
         assert_eq!(on_active.bare(on_active.geo.rows[0]), BACKGROUND);
+
+        // The icon is antialiased against the row it sits on: blended against
+        // the plain background it would ring the hovered row in dark pixels.
+        let channels = |p: u32| [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff];
+        let floor = channels(ROW_HOVER);
+        let cell = on_idle.icon_cell(on_idle.geo.rows[0]);
+        for p in on_idle.pixels(cell) {
+            assert!(
+                channels(p)
+                    .iter()
+                    .zip(floor)
+                    .all(|(got, least)| *got >= least),
+                "{p:#08x} under the icon is darker than the row"
+            );
+        }
     }
 
     #[test]
@@ -612,11 +949,11 @@ mod tests {
 
     #[test]
     fn an_idle_tab_with_unseen_output_shows_a_dot_and_a_quiet_one_does_not() {
-        let dot_pixels = DOT * DOT - 4;
+        let dot_pixels = px(DOT) * px(DOT) - 4;
         let noisy = [item("HH", true, false), item("HH", false, true)];
         let s = shoot(32.0, wide(), &noisy, Hit::Content);
         assert_eq!(
-            s.count(s.marker_cell(s.geo.rows[1]), |p| p == ACCENT),
+            s.count(s.geo.dot(s.geo.rows[1]), |p| p == ACCENT),
             dot_pixels
         );
         assert_eq!(s.count(s.geo.rows[1], |p| p == ACCENT), dot_pixels);
@@ -624,6 +961,42 @@ mod tests {
         let quiet = [item("HH", true, false), item("HH", false, false)];
         let s = shoot(32.0, wide(), &quiet, Hit::Content);
         assert_eq!(s.count(s.geo.rows[1], |p| p == ACCENT), 0);
+
+        // A path long enough to reach the dot has to stop short of it, or the
+        // two draw over each other.
+        let long = "H".repeat(200);
+        let with = [
+            item("HH", true, false),
+            Item {
+                path: &long,
+                ..item("HH", false, true)
+            },
+        ];
+        let without = [
+            item("HH", true, false),
+            Item {
+                path: &long,
+                ..item("HH", false, false)
+            },
+        ];
+        let noisy = shoot(32.0, dot_sized(32.0), &with, Hit::Content);
+        let quiet = shoot(32.0, dot_sized(32.0), &without, Hit::Content);
+        let cells = |s: &Shot| {
+            let line = s.path_line(s.geo.rows[1]);
+            (0..(line.w / s.cell.0).floor() as usize)
+                .filter(|col| {
+                    let x = line.x + *col as f32 * s.cell.0;
+                    let cell = Rect::new(x, line.y, s.cell.0, line.h);
+                    s.count(cell, |p| p == MUTED) > 0
+                })
+                .count()
+        };
+        assert!(
+            cells(&noisy) < cells(&quiet),
+            "the path kept its last cell under the dot: {} of {}",
+            cells(&noisy),
+            cells(&quiet)
+        );
     }
 
     #[test]
@@ -678,7 +1051,7 @@ mod tests {
         let mut s = shoot(font_px, sidebar, items, Hit::Content);
         let font = std::fs::read(crate::FONT_PATH).expect("the system font");
         let mut renderer = Renderer::new(&font, font_px, &config::default_palette()).unwrap();
-        let glyphs = Glyphs::pick(|c| renderer.has_glyph(c), 'x', '|');
+        let glyphs = Glyphs::pick(|c| renderer.has_glyph(c), 'x');
         let drag = drag(&s.geo);
         draw_drag(
             &mut renderer,
@@ -688,6 +1061,7 @@ mod tests {
             items,
             &drag,
             &glyphs,
+            &mut Logos::none(),
         );
         s
     }
@@ -861,8 +1235,8 @@ mod tests {
         let line = s.geo.slot_line(0).unwrap();
         assert_eq!(s.pixels(held), lifted.pixels(rows[1]));
         assert_eq!(s.count(rows[1], |p| p != BACKGROUND), 0, "its place");
-        assert_eq!((px(line.w), px(line.h)), (38, 2));
-        assert_eq!(s.count(line, |p| p == ACCENT), 38 * 2);
+        assert_eq!((px(line.w), px(line.h)), (px(rows[0].w), 2));
+        assert_eq!(s.count(line, |p| p == ACCENT), px(rows[0].w) * 2);
         assert_eq!(s.pixels(rows[0]), plain.pixels(rows[0]));
         let right = s.geo.sidebar.w;
         let outside = Rect::new(right, 0.0, WIN.0 as f32 - right, WIN.1 as f32);
@@ -905,14 +1279,12 @@ mod tests {
             Item {
                 title: &long,
                 path: &long,
-                active: false,
-                activity: false,
-                cursor: None,
+                ..item("", false, false)
             },
             item("HH", true, false),
         ];
         let (cw, ch) = cell(32.0);
-        let s = shoot(32.0, tight(cw), &items, Hit::Content);
+        let s = shoot(32.0, tight(32.0), &items, Hit::Content);
         let row = s.geo.rows[0];
         let inset = Rect::new(row.x + row.w - INSET, row.y, INSET, row.h);
         assert_eq!(
@@ -924,7 +1296,7 @@ mod tests {
         assert!(s.count(s.path_line(row), |p| p == MUTED) > 0);
 
         for line in [s.title_line(row), s.path_line(row)] {
-            let cols = ((line.w - INSET) / cw).floor();
+            let cols = (line.w / cw).floor();
             let at = |col: f32| s.pixels(Rect::new(line.x + col * cw, line.y, cw, ch));
             assert_eq!(at(0.0), at(1.0), "two cells of the same letter differ");
             assert_ne!(at(cols - 1.0), at(0.0), "the last cell is not an ellipsis");
@@ -1102,14 +1474,13 @@ mod tests {
     }
 
     #[test]
-    fn a_rail_square_shows_two_characters_and_marks_the_active_tab_with_a_bar() {
-        assert_eq!(initials("foot-terminal", 3), "fo");
-        assert_eq!(initials("foot-terminal", 1), "f");
-        assert_eq!(initials("x", 3), "x");
-        assert_eq!(initials("ñandú", 2), "ña");
-
+    fn a_rail_row_shows_the_icon_over_a_name_cut_to_eight_characters() {
         let items = [
-            item("HH", true, false),
+            Item {
+                icon: Icon::Claude,
+                path: r"~\code\foot-terminal",
+                ..item("foot-terminal", true, false)
+            },
             item("HH", false, true),
             item("HH", false, false),
         ];
@@ -1119,19 +1490,37 @@ mod tests {
         assert_eq!(s.at(active.x, active.y + 1.0), ACCENT);
         assert_eq!(s.at(active.x + 1.0, active.y + active.h - 1.0), ACCENT);
         assert_eq!(s.at(active.x + 2.0, active.y + 1.0), ROW_ACTIVE);
-        assert_eq!(s.at(active.x + active.w - 1.0, active.y + 1.0), ROW_ACTIVE);
-        assert!(s.count(active, |p| p == TITLE_ACTIVE) > 0, "no initials");
+        assert!(
+            s.count(s.icon_cell(active), |p| p == CLAUDE_MARK) > 0,
+            "no Claude mark"
+        );
+        let name = s.title_line(active);
+        assert!(s.count(name, |p| p == TITLE_ACTIVE) > 0, "no name");
+        assert!(name.y > s.icon_cell(active).y, "the name is not under it");
+
+        // A cell small enough that the rail has room for more than the cap,
+        // or the cap is not what the truncation is being measured against.
+        let small = shoot(8.0, rail(), &items, Hit::Content);
+        let line = small.title_line(small.geo.rows[0]);
+        let room = (line.w / small.cell.0).floor() as usize;
+        assert!(room > RAIL_NAME, "the rail fits only {room} characters");
+        let inked = (0..room)
+            .filter(|col| {
+                let x = line.x + *col as f32 * small.cell.0;
+                let cell = Rect::new(x, line.y, small.cell.0, line.h);
+                small.count(cell, |p| p != ROW_ACTIVE) > 0
+            })
+            .count();
+        assert_eq!(inked, 8, "the name is not cut to eight characters");
 
         assert_eq!(s.at(noisy.x, noisy.y + 1.0), BACKGROUND, "a bar on idle");
-        assert_eq!(s.count(noisy, |p| p == ACCENT), DOT * DOT - 4);
-        assert!(s.count(noisy, |p| p == TITLE) > 0, "no initials");
-        assert_eq!(s.count(quiet, |p| p == ACCENT), 0);
-
-        let (left, top, right, bottom) = s.margins(quiet, BACKGROUND);
-        assert!(
-            left.abs_diff(right) <= 2 && top.abs_diff(bottom) <= 4,
-            "the initials are off centre: {left} left, {right} right, {top} above, {bottom} below"
+        assert_eq!(s.count(noisy, |p| p == ACCENT), px(DOT) * px(DOT) - 4);
+        assert_eq!(
+            s.count(s.geo.dot(noisy), |p| p == ACCENT),
+            px(DOT) * px(DOT) - 4
         );
+        assert!(s.count(s.title_line(noisy), |p| p == TITLE) > 0, "no name");
+        assert_eq!(s.count(quiet, |p| p == ACCENT), 0);
 
         let hovered = shoot(20.0, rail(), &items, Hit::Row(2));
         let quiet = hovered.geo.rows[2];
@@ -1225,8 +1614,8 @@ mod tests {
         let before = s.geo.rows[s.geo.rows.len() - 2];
         assert_eq!(s.bare(last), ROW_ACTIVE, "the active tab is the last row");
         assert_eq!(
-            s.count(s.marker_cell(before), |p| p == ACCENT),
-            DOT * DOT - 4
+            s.count(s.geo.dot(before), |p| p == ACCENT),
+            px(DOT) * px(DOT) - 4
         );
         assert_eq!(s.bare(s.geo.rows[0]), BACKGROUND);
     }

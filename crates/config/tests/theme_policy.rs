@@ -55,3 +55,10 @@ fn colours_land_in_the_slot_of_the_variant_they_were_built_for() {
     assert!(dark.light.is_empty());
     assert_eq!(dark.dark.background, Some(0x0012_3456));
 }
+
+#[test]
+fn a_theme_may_not_point_at_an_icon_file() {
+    let (p, problems) = parse_theme("[tab-icons]\nclaude=C:\\evil.png\n");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(p.tab_icons.is_empty());
+}

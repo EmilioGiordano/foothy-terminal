@@ -5,6 +5,7 @@ use std::time::Instant;
 use input::Key;
 use input::field::Field;
 use layout::Rect;
+use layout::icon::{self, Icon, Place};
 use layout::tabs::{Strip, TabId};
 
 use crate::panes::Panes;
@@ -17,9 +18,13 @@ struct Meta {
     path: String,
     name: Option<String>,
     activity: bool,
+    command: Option<String>,
+    place: Place,
 }
 
 impl Meta {
+    /// The `.git` probe only runs when the directory changes: OSC 7 reports it
+    /// once per prompt, and this is called every frame.
     fn show(&mut self, dir: Option<&Path>, home: Option<&Path>) {
         if self.dir.as_deref() == dir {
             return;
@@ -27,10 +32,17 @@ impl Meta {
         self.dir = dir.map(Path::to_path_buf);
         self.folder = dir.map(folder_name).unwrap_or_default();
         self.path = dir.map(|d| display_path(d, home)).unwrap_or_default();
+        self.place = dir
+            .map(|d| place(d, home, |p| p.exists()))
+            .unwrap_or_default();
     }
 
     fn title(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.folder)
+    }
+
+    fn icon(&self) -> Icon {
+        icon::pick(self.command.as_deref(), self.place)
     }
 }
 
@@ -81,6 +93,22 @@ pub fn display_path(dir: &Path, home: Option<&Path>) -> String {
         };
     }
     dir.display().to_string()
+}
+
+fn is_home(dir: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|home| under(dir, home).is_some_and(|rest| rest.as_os_str().is_empty()))
+}
+
+// `.git` is a directory in a clone but a file holding a `gitdir:` line in a
+// worktree or a submodule, so the test is existence, never `is_dir`.
+fn place(dir: &Path, home: Option<&Path>, exists: impl Fn(&Path) -> bool) -> Place {
+    if is_home(dir, home) {
+        Place::Home
+    } else if dir.ancestors().any(|up| exists(&up.join(".git"))) {
+        Place::Repo
+    } else {
+        Place::Folder
+    }
 }
 
 fn expand_tilde(text: &str, home: Option<&Path>) -> PathBuf {
@@ -176,8 +204,10 @@ impl Tabs {
             } else {
                 self.background.get(id)
             };
-            if let Some(panes) = panes {
-                meta.show(panes.dir(), self.home.as_deref());
+            let Some(panes) = panes else { continue };
+            meta.show(panes.dir(), self.home.as_deref());
+            if meta.command.as_deref() != panes.command() {
+                meta.command = panes.command().map(str::to_string);
             }
         }
     }
@@ -202,6 +232,8 @@ impl Tabs {
                     active: *id == shown,
                     activity: meta.activity,
                     cursor: edit.map(|r| r.field.cursor()),
+                    icon: meta.icon(),
+                    command: meta.command.as_deref(),
                 })
             })
             .collect()
@@ -1254,6 +1286,95 @@ mod tests {
             display_path(Path::new(r"d:\users\josé\code"), Some(home)),
             r"d:\users\josé\code",
             "another drive is not under home"
+        );
+    }
+
+    #[test]
+    fn a_shell_shows_whether_it_sits_in_a_repo_in_its_home_or_in_a_plain_folder() {
+        let home = Path::new(r"C:\Users\ana");
+        let repo = Path::new(r"C:\Users\ana\code\foothy");
+        let dot_git = repo.join(".git");
+        let found = |p: &Path| p == dot_git;
+        assert_eq!(place(repo, Some(home), found), Place::Repo);
+        assert_eq!(
+            place(&repo.join(r"crates\layout"), Some(home), found),
+            Place::Repo,
+            "a subdirectory of a repository is in the repository"
+        );
+        assert_eq!(place(home, Some(home), |_| false), Place::Home);
+        assert_eq!(
+            place(Path::new(r"c:\users\ANA"), Some(home), |_| false),
+            Place::Home,
+            "home matches whatever its case"
+        );
+        assert_eq!(
+            place(home, Some(home), |_| true),
+            Place::Home,
+            "home is home even when it is also a repository"
+        );
+        assert_eq!(
+            place(&home.join("notes"), Some(home), |_| false),
+            Place::Folder,
+            "inside home is not home"
+        );
+        assert_eq!(place(repo, None, |_| false), Place::Folder);
+    }
+
+    #[test]
+    fn the_dot_git_a_worktree_leaves_behind_is_a_file_and_still_counts() {
+        let root = std::env::temp_dir().join(format!("foothy-worktree-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("a temporary directory");
+        std::fs::write(root.join(".git"), "gitdir: C:\\repo\\.git\\worktrees\\wt\n")
+            .expect("a .git file");
+        let mut meta = Meta::default();
+        meta.show(Some(&root), None);
+        assert_eq!(meta.icon(), Icon::Place(Place::Repo));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_row_carries_the_command_its_shell_reported_and_the_icon_for_it() {
+        let home = Path::new(r"C:\Users\ana");
+        let mut tabs = Tabs::new(Some(home.to_path_buf()));
+        let (mut active, wire) = on_a_wire(home);
+        let icon_of = |tabs: &mut Tabs, active: &Panes| tabs.items(active)[0].icon;
+        let command_of =
+            |tabs: &mut Tabs, active: &Panes| tabs.items(active)[0].command.map(str::to_string);
+        assert_eq!(icon_of(&mut tabs, &active), Icon::Place(Place::Home));
+        assert_eq!(command_of(&mut tabs, &active), None);
+
+        wire.say(b"\x1b]133;C;cmd=codex\x1b\\");
+        tabs.pump(&mut active, Instant::now());
+        assert_eq!(icon_of(&mut tabs, &active), Icon::Agent(['C', 'x']));
+        assert_eq!(command_of(&mut tabs, &active).as_deref(), Some("codex"));
+
+        wire.say(b"\x1b]133;D;0\x1b\\");
+        tabs.pump(&mut active, Instant::now());
+        assert_eq!(icon_of(&mut tabs, &active), Icon::Place(Place::Home));
+        assert_eq!(command_of(&mut tabs, &active), None);
+    }
+
+    #[test]
+    fn a_running_command_takes_the_icon_over_and_gives_it_back_when_it_ends() {
+        let mut meta = Meta::default();
+        meta.show(
+            Some(Path::new(r"C:\Users\ana")),
+            Some(Path::new(r"C:\Users\ana")),
+        );
+        assert_eq!(meta.icon(), Icon::Place(Place::Home));
+
+        meta.command = Some("claude".to_string());
+        assert_eq!(meta.icon(), Icon::Claude);
+        meta.command = Some(r"C:\tools\codex.exe --yolo".to_string());
+        assert_eq!(meta.icon(), Icon::Agent(['C', 'x']));
+        meta.command = Some("cargo test".to_string());
+        assert_eq!(meta.icon(), Icon::Command);
+
+        meta.command = None;
+        assert_eq!(
+            meta.icon(),
+            Icon::Place(Place::Home),
+            "the place is still known once nothing runs"
         );
     }
 

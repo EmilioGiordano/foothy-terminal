@@ -139,6 +139,10 @@ pub fn themes_dir() -> Option<PathBuf> {
     dir().map(|d| d.join("themes"))
 }
 
+pub fn icons_dir() -> Option<PathBuf> {
+    dir().map(|d| d.join("icons"))
+}
+
 /// A theme the user dropped in `%APPDATA%\foothy\themes`. Rejected names are
 /// left out: `load` would refuse them, so showing one promises a theme that
 /// cannot be committed.
@@ -338,12 +342,16 @@ pub fn chip_file() -> String {
     format!("chip-{}.conf", std::process::id())
 }
 
-fn chip_dir() -> PathBuf {
+pub fn script_file() -> String {
+    format!("prompt-{}.ps1", std::process::id())
+}
+
+pub fn scratch_dir() -> PathBuf {
     std::env::temp_dir().join("foothy")
 }
 
 pub fn chip_path() -> PathBuf {
-    chip_dir().join(chip_file())
+    scratch_dir().join(chip_file())
 }
 
 pub fn save_chip_in(dir: &std::path::Path, text: &str) -> std::io::Result<()> {
@@ -351,18 +359,34 @@ pub fn save_chip_in(dir: &std::path::Path, text: &str) -> std::io::Result<()> {
 }
 
 pub fn save_chip(text: &str) -> std::io::Result<()> {
-    save_chip_in(&chip_dir(), text)
+    save_chip_in(&scratch_dir(), text)
 }
 
-pub fn remove_chip_in(dir: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::remove_file(dir.join(chip_file())) {
+pub fn save_script_in(dir: &std::path::Path, text: &str) -> std::io::Result<()> {
+    write_replacing(dir, &script_file(), text)
+}
+
+fn remove_file_in(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(name)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
+pub fn remove_chip_in(dir: &std::path::Path) -> std::io::Result<()> {
+    remove_file_in(dir, &chip_file())
+}
+
 pub fn remove_chip() {
-    let _ = remove_chip_in(&chip_dir());
+    let _ = remove_chip_in(&scratch_dir());
+}
+
+pub fn remove_script_in(dir: &std::path::Path) -> std::io::Result<()> {
+    remove_file_in(dir, &script_file())
+}
+
+pub fn remove_script() {
+    let _ = remove_script_in(&scratch_dir());
 }
 
 pub fn save_state(state: &State, field: Field) -> std::io::Result<()> {
@@ -978,6 +1002,28 @@ mod tests {
     fn the_chip_path_sits_under_the_temp_directory() {
         assert!(chip_path().ends_with(chip_file()));
         assert!(chip_path().starts_with(std::env::temp_dir()));
+    }
+
+    /// The prompt script is per-process scratch like the chip file, in the same
+    /// directory and gone when the window is.
+    #[test]
+    fn the_prompt_script_lives_and_dies_beside_the_chip_file() {
+        assert_eq!(chip_path(), scratch_dir().join(chip_file()));
+        assert!(scratch_dir().starts_with(std::env::temp_dir()));
+        assert!(script_file().contains(&std::process::id().to_string()));
+
+        let dir = std::env::temp_dir().join("foothy-test-script");
+        let _ = std::fs::remove_dir_all(&dir);
+        save_script_in(&dir, "$x = 1\n").unwrap();
+        let text = std::fs::read_to_string(dir.join(script_file())).unwrap();
+        remove_script_in(&dir).unwrap();
+        let gone = !dir.join(script_file()).exists();
+        let again = remove_script_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(text, "$x = 1\n");
+        assert!(gone);
+        assert!(again.is_ok(), "{again:?}");
     }
 
     #[test]

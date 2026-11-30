@@ -297,3 +297,41 @@ fn working_directory_is_kept_verbatim_and_only_under_main() {
     let elsewhere = clean("[colors-dark]\nworking-directory=C:\\x\n");
     assert_eq!(elsewhere.settings.working_directory, None);
 }
+
+#[test]
+fn a_tab_icon_maps_a_folded_command_name_to_a_file_kept_verbatim() {
+    let p = clean("[tab-icons]\nCodex = codex.png\nagy=C:\\logos\\my logo.png\n");
+    assert_eq!(
+        p.tab_icons.get("codex").map(String::as_str),
+        Some("codex.png")
+    );
+    assert_eq!(
+        p.tab_icons.get("agy").map(String::as_str),
+        Some("C:\\logos\\my logo.png")
+    );
+    assert_eq!(
+        p.tab_icons.get("Codex"),
+        None,
+        "the key is folded once, at parse"
+    );
+    assert_eq!(
+        p.resolve(Variant::Dark).tab_icons,
+        p.tab_icons,
+        "the resolved config carries the mapping"
+    );
+}
+
+#[test]
+fn a_tab_icon_with_no_file_is_a_problem_and_sets_nothing() {
+    let (p, problems) = parse("[tab-icons]\ncodex=\n");
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].line, 2);
+    assert!(p.tab_icons.is_empty());
+}
+
+#[test]
+fn tab_icon_keys_outside_their_section_are_ignored() {
+    let p = clean("[main]\ncodex=codex.png\n[colors-dark]\ncargo=cargo.png\n");
+    assert!(p.tab_icons.is_empty());
+    assert!(clean("codex=codex.png\n").tab_icons.is_empty());
+}

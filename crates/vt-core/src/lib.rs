@@ -10,8 +10,9 @@ use alacritty_terminal::term::Config;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::Processor;
 
-mod cwd;
+mod osc;
 pub mod pty;
+mod shell;
 
 pub use alacritty_terminal::event::Event as TermEvent;
 pub use alacritty_terminal::grid::Scroll;
@@ -19,6 +20,7 @@ pub use alacritty_terminal::index::Side;
 pub use alacritty_terminal::selection::{SelectionRange, SelectionType};
 pub use alacritty_terminal::term::{MIN_COLUMNS, MIN_SCREEN_LINES};
 pub use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
+pub use shell::CommandState;
 
 #[derive(Clone)]
 pub struct EventSink(Sender<Event>);
@@ -72,7 +74,7 @@ pub struct Terminal {
     parser: Processor,
     events: Receiver<Event>,
     pending: Vec<Event>,
-    cwd: cwd::Scanner,
+    osc: osc::Scanner,
     reported_cwd: Option<PathBuf>,
 }
 
@@ -107,26 +109,38 @@ impl Terminal {
             parser: Processor::new(),
             events,
             pending: Vec::new(),
-            cwd: cwd::Scanner::default(),
+            osc: osc::Scanner::default(),
             reported_cwd: None,
         }
     }
 
-    // The parser drops OSC 7 (vte 0.15 `ansi.rs`, `osc_dispatch`), so the
-    // scanner has to see the bytes itself.
+    // The parser drops OSC 7 and OSC 133 (vte 0.15 `ansi.rs`, `osc_dispatch`),
+    // so the scanner has to see the bytes itself.
     pub fn feed(&mut self, bytes: &[u8]) {
-        if let Some(dir) = self.cwd.feed(bytes) {
+        if let Some(dir) = self.osc.feed(bytes) {
             self.reported_cwd = Some(dir);
         }
         self.parser.advance(&mut self.term, bytes);
     }
 
     pub fn set_local_host(&mut self, host: Option<&str>) {
-        self.cwd.set_host(host);
+        self.osc.set_host(host);
     }
 
     pub fn take_cwd(&mut self) -> Option<PathBuf> {
         self.reported_cwd.take()
+    }
+
+    pub fn command_state(&self) -> CommandState {
+        self.osc.marks().state
+    }
+
+    pub fn last_exit(&self) -> Option<i32> {
+        self.osc.marks().last_exit
+    }
+
+    pub fn command_name(&self) -> Option<&str> {
+        self.osc.marks().command.as_deref()
     }
 
     fn pump(&mut self) {
@@ -420,6 +434,46 @@ mod tests {
         t.set_local_host(Some("WORKBOX"));
         t.feed(b"\x1b]7;file://workbox/C:/x\x07");
         assert_eq!(t.take_cwd(), Some(PathBuf::from(r"C:\x")));
+    }
+
+    #[test]
+    fn a_command_mark_sets_the_state_and_leaves_the_grid_alone() {
+        let mut t = term();
+        assert_eq!(t.command_state(), CommandState::Idle);
+        assert_eq!(t.last_exit(), None);
+
+        assert_eq!(t.command_name(), None);
+
+        t.feed(b"ab\x1b]133;C;cmd=claude\x1b\\cd");
+        assert_eq!(t.command_state(), CommandState::Running);
+        assert_eq!(t.command_name(), Some("claude"));
+        assert_eq!(t.line_text(0), "abcd");
+        assert_eq!(t.cursor(), (0, 4));
+        assert_eq!(
+            t.drain_events().len(),
+            0,
+            "the parser has nothing to say about OSC 133"
+        );
+        assert_eq!(t.take_pty_replies(), b"");
+
+        t.feed(b"ef\x1b]133;D;3\x07gh");
+        assert_eq!(t.command_state(), CommandState::Idle);
+        assert_eq!(t.last_exit(), Some(3));
+        assert_eq!(t.command_name(), None, "nothing is running any more");
+        assert_eq!(t.line_text(0), "abcdefgh");
+    }
+
+    #[test]
+    fn a_command_mark_split_across_reads_reaches_the_terminal() {
+        let mut t = term();
+        t.feed(b"x\x1b]13");
+        t.feed(b"3;");
+        assert_eq!(t.command_state(), CommandState::Idle);
+        t.feed(b"C\x1b");
+        assert_eq!(t.command_state(), CommandState::Idle);
+        t.feed(b"\\y");
+        assert_eq!(t.command_state(), CommandState::Running);
+        assert_eq!(t.line_text(0), "xy");
     }
 
     #[test]
