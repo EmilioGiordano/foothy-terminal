@@ -8,14 +8,16 @@ use crate::config_file;
 
 pub const FILE: &str = "session.json";
 const VERSION: u64 = 1;
-const MAX_BYTES: usize = 1 << 20;
+pub(super) const MAX_BYTES: usize = 1 << 20;
 /// Every pane restored is a shell started, so this bounds what a file can cost.
 const MAX_PANES: usize = 128;
 const MAX_NAME: usize = 256;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Launch {
-    pub restore: bool,
+/// Both strings complete the sentence "session.json ...".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Unreadable(String),
+    Unusable(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +33,12 @@ pub struct Tab {
 pub struct Session {
     pub tabs: Vec<Tab>,
     pub active: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Salvaged {
+    pub session: Session,
+    pub dropped: usize,
 }
 
 const ROW: &str = "row";
@@ -98,6 +106,13 @@ fn node(
     })
 }
 
+/// `kept` holds the original index of each survivor, in order. A tab that was
+/// dropped hands the focus to the one that took its place.
+pub(super) fn active_after(wanted: usize, kept: &[usize]) -> usize {
+    let at = kept.iter().filter(|was| **was < wanted).count();
+    at.min(kept.len().saturating_sub(1))
+}
+
 fn index(value: Option<&Value>, len: usize) -> usize {
     value
         .and_then(Value::as_u64)
@@ -147,8 +162,10 @@ impl Session {
         format!("{root:#}\n")
     }
 
-    /// The error completes the sentence "session.json ...".
-    pub fn parse(text: &str) -> Result<Self, String> {
+    /// A tab that cannot be read is dropped and the rest are kept; the error
+    /// is for a file no tab survives, and completes the sentence
+    /// "session.json ...".
+    pub fn parse(text: &str) -> Result<Salvaged, String> {
         let root: Value =
             serde_json::from_str(text).map_err(|e| format!("is not valid JSON ({e})"))?;
         match root.get("version") {
@@ -160,25 +177,42 @@ impl Session {
             }
             None => return Err("has no version".to_string()),
         }
-        let tabs = root
+        let values = root
             .get("tabs")
             .and_then(Value::as_array)
             .filter(|tabs| !tabs.is_empty())
             .ok_or("has no tabs")?;
         let mut budget = MAX_PANES;
-        let tabs = tabs
-            .iter()
-            .map(|value| tab(value, &mut budget))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            active: index(root.get("active"), tabs.len()),
-            tabs,
+        let mut tabs = Vec::new();
+        let mut kept = Vec::new();
+        let mut why = None;
+        for (at, value) in values.iter().enumerate() {
+            match tab(value, &mut budget) {
+                Ok(tab) => {
+                    kept.push(at);
+                    tabs.push(tab);
+                }
+                Err(said) => {
+                    why.get_or_insert(said);
+                }
+            }
+        }
+        if tabs.is_empty() {
+            return Err(why.unwrap_or_else(|| "has no tabs".to_string()));
+        }
+        let wanted = index(root.get("active"), values.len());
+        Ok(Salvaged {
+            dropped: values.len() - tabs.len(),
+            session: Self {
+                active: active_after(wanted, &kept),
+                tabs,
+            },
         })
     }
 }
 
-pub fn read_in(dir: &Path) -> Result<Option<String>, String> {
-    let unreadable = |e: std::io::Error| format!("could not be read ({e})");
+pub fn read_in(dir: &Path) -> Result<Option<String>, Refusal> {
+    let unreadable = |e: std::io::Error| Refusal::Unreadable(format!("could not be read ({e})"));
     let file = match std::fs::File::open(dir.join(FILE)) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -189,111 +223,31 @@ pub fn read_in(dir: &Path) -> Result<Option<String>, String> {
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
     if bytes.len() > MAX_BYTES {
-        return Err(format!("is larger than {MAX_BYTES} bytes"));
+        return Err(Refusal::Unusable(format!(
+            "is larger than {MAX_BYTES} bytes"
+        )));
     }
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|_| "is not UTF-8 text".to_string())
-}
-
-pub fn read() -> Result<Option<String>, String> {
-    match config_file::dir() {
-        Some(dir) => read_in(&dir),
-        None => Ok(None),
-    }
+        .map_err(|_| Refusal::Unusable("is not UTF-8 text".to_string()))
 }
 
 pub fn save_in(dir: &Path, session: &Session) -> std::io::Result<()> {
     config_file::write_replacing(dir, FILE, &session.to_json())
 }
 
-pub fn save(session: &Session) -> std::io::Result<()> {
-    let dir = config_file::dir()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "APPDATA is not set"))?;
-    save_in(&dir, session)
-}
-
-/// `Ok(None)` is a start with nothing to restore; `Err` is one that had a file
-/// and could not use it. Neither writes, so a file that was refused is kept.
-pub fn load(
-    launch: Launch,
-    enabled: bool,
-    read: impl FnOnce() -> Result<Option<String>, String>,
-) -> Result<Option<Session>, String> {
-    if !(launch.restore && enabled) {
-        return Ok(None);
-    }
-    match read()? {
-        Some(text) => Session::parse(&text).map(Some),
-        None => Ok(None),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::fixture::{branch, dir, lone, scratch, three_tabs};
     use Orientation::{Horizontal, Vertical};
 
-    const RESTORE: Launch = Launch { restore: true };
-
-    fn branch(orientation: Orientation, children: Vec<Shape>, flex: &[f32]) -> Shape {
-        Shape::Branch {
-            orientation,
-            children,
-            flex: flex.to_vec(),
-        }
-    }
-
-    fn dir(path: &str) -> Option<PathBuf> {
-        Some(PathBuf::from(path))
-    }
-
-    fn lone(path: &str) -> Tab {
-        Tab {
-            name: None,
-            shape: Shape::Leaf,
-            dirs: vec![dir(path)],
-            focus: 0,
-        }
-    }
-
-    fn three_tabs() -> Session {
-        Session {
-            tabs: vec![
-                lone(r"C:\Users\ana"),
-                Tab {
-                    name: Some("build \"all\" \\ ñ 中".to_string()),
-                    shape: branch(
-                        Horizontal,
-                        vec![
-                            Shape::Leaf,
-                            branch(Vertical, vec![Shape::Leaf, Shape::Leaf], &[0.75, 0.25]),
-                        ],
-                        &[0.25, 0.75],
-                    ),
-                    dirs: vec![dir(r"D:\my work\ñandú"), None, dir(r"C:\")],
-                    focus: 2,
-                },
-                Tab {
-                    name: Some("logs".to_string()),
-                    shape: branch(Vertical, vec![Shape::Leaf, Shape::Leaf], &[0.5, 0.5]),
-                    dirs: vec![None, dir(r"E:\logs")],
-                    focus: 1,
-                },
-            ],
-            active: 1,
-        }
-    }
-
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("foothy-session-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn parsed(text: &str) -> Result<Session, String> {
+        Session::parse(text).map(|salvaged| salvaged.session)
     }
 
     fn refusal(text: &str) -> String {
-        match Session::parse(text) {
+        match parsed(text) {
             Ok(session) => panic!("{text:?} was read as {session:?}"),
             Err(why) => why,
         }
@@ -307,9 +261,9 @@ mod tests {
     fn a_session_comes_back_from_its_own_text_unchanged() {
         let session = three_tabs();
         let text = session.to_json();
-        assert_eq!(Session::parse(&text), Ok(session.clone()));
+        assert_eq!(parsed(&text), Ok(session.clone()));
         assert_eq!(
-            Session::parse(&text).unwrap().to_json(),
+            parsed(&text).unwrap().to_json(),
             text,
             "a second save must not drift"
         );
@@ -318,7 +272,7 @@ mod tests {
             tabs: vec![lone(r"C:\one")],
             active: 0,
         };
-        assert_eq!(Session::parse(&one.to_json()), Ok(one));
+        assert_eq!(parsed(&one.to_json()), Ok(one));
     }
 
     #[test]
@@ -341,7 +295,7 @@ mod tests {
             active: 0,
         };
 
-        let back = Session::parse(&session.to_json()).unwrap();
+        let back = parsed(&session.to_json()).unwrap();
         assert_eq!(back.tabs[0].dirs, session.tabs[0].dirs);
         let (rebuilt, panes) = Tree::from_shape(&back.tabs[0].shape).unwrap();
         let (was, now) = (tree.layout(area), rebuilt.layout(area));
@@ -398,7 +352,7 @@ mod tests {
             ],
             active: 1,
         };
-        assert_eq!(Session::parse(text), Ok(want.clone()));
+        assert_eq!(parsed(text), Ok(want.clone()));
 
         let written: Value = serde_json::from_str(&want.to_json()).unwrap();
         let golden: Value = serde_json::from_str(text).unwrap();
@@ -425,20 +379,65 @@ mod tests {
         for text in [
             r#"{"version":1,"tabs":[{}]}"#,
             r#"{"version":1,"tabs":[7]}"#,
-            r#"{"version":1,"tabs":[{"tree":{}},{"name":"no tree"}]}"#,
+            r#"{"version":1,"tabs":[{"name":"no tree"},{"also":"no tree"}]}"#,
         ] {
             assert_eq!(refusal(text), "has a tab with no tree", "{text:?}");
         }
     }
 
     #[test]
+    fn a_tab_that_cannot_be_read_costs_that_tab_and_not_the_file() {
+        let of =
+            |tabs: &str| Session::parse(&format!(r#"{{"version":1,"tabs":[{tabs}]}}"#)).unwrap();
+        let good = r#"{"name":"keep","tree":{"cwd":"C:\\a"}}"#;
+        let broken = r#"{"name":"lose"}"#;
+
+        let one_bad = of(&format!("{good},{broken},{good}"));
+        assert_eq!(one_bad.dropped, 1);
+        assert_eq!(one_bad.session.tabs.len(), 2);
+        for tab in &one_bad.session.tabs {
+            assert_eq!(tab.name.as_deref(), Some("keep"));
+            assert_eq!(tab.dirs, [dir(r"C:\a")]);
+        }
+
+        let kept = of(&format!("{broken},{good},{broken}"));
+        assert_eq!((kept.dropped, kept.session.tabs.len()), (2, 1));
+    }
+
+    #[test]
+    fn the_tab_that_was_on_screen_keeps_the_focus_when_another_is_dropped() {
+        let of = |tabs: &str, active: usize| {
+            let text = format!(r#"{{"version":1,"active":{active},"tabs":[{tabs}]}}"#);
+            Session::parse(&text).unwrap().session
+        };
+        let good = r#"{"tree":{}}"#;
+        let bad = r#"{}"#;
+        let named = |name: &str| format!(r#"{{"name":"{name}","tree":{{}}}}"#);
+
+        let tabs = format!("{bad},{},{bad},{}", named("second"), named("fourth"));
+        let names = |active: usize| {
+            let session = of(&tabs, active);
+            let at = session.active;
+            session.tabs[at].name.clone().unwrap()
+        };
+        assert_eq!(names(1), "second", "the active tab survived");
+        assert_eq!(names(3), "fourth", "the active tab survived");
+        assert_eq!(names(0), "second", "a dropped tab hands the focus on");
+        assert_eq!(names(2), "fourth", "a dropped tab hands the focus on");
+
+        let trailing = format!("{},{bad},{bad}", named("only"));
+        assert_eq!(of(&trailing, 2).active, 0, "clamped to what is left");
+        assert_eq!(of(&format!("{good},{good}"), 1).active, 1);
+    }
+
+    #[test]
     fn a_file_cut_short_anywhere_is_refused() {
         let whole = three_tabs().to_json();
         let whole = whole.trim_end();
-        assert!(Session::parse(whole).is_ok());
+        assert!(parsed(whole).is_ok());
         for end in (0..whole.len()).filter(|end| whole.is_char_boundary(*end)) {
             assert!(
-                Session::parse(&whole[..end]).is_err(),
+                parsed(&whole[..end]).is_err(),
                 "the first {end} bytes were read as a session"
             );
         }
@@ -447,7 +446,7 @@ mod tests {
     #[test]
     fn only_version_1_is_read() {
         let of = |version: &str| format!(r#"{{"version":{version},"tabs":[{{"tree":{{}}}}]}}"#);
-        assert!(Session::parse(&of("1")).is_ok());
+        assert!(parsed(&of("1")).is_ok());
         for version in ["0", "2", "99", "-1", "1.5", "\"1\"", "null", "[1]", "true"] {
             let why = refusal(&of(version));
             assert!(
@@ -465,7 +464,7 @@ mod tests {
             )
         };
         let read = |extra: &str, tab: &str| {
-            let session = Session::parse(&two(extra, tab)).unwrap();
+            let session = parsed(&two(extra, tab)).unwrap();
             assert_eq!(session.tabs.len(), 2);
             (session.active, session.tabs[1].focus)
         };
@@ -488,7 +487,7 @@ mod tests {
     fn a_name_is_kept_only_when_it_could_have_been_typed() {
         let named = |name: &str| {
             let text = format!(r#"{{"version":1,"tabs":[{{"name":{name},"tree":{{}}}}]}}"#);
-            Session::parse(&text).unwrap().tabs.remove(0).name
+            parsed(&text).unwrap().tabs.remove(0).name
         };
         assert_eq!(named("\"build\""), Some("build".to_string()));
         assert_eq!(named("\"  my build \""), Some("my build".to_string()));
@@ -512,13 +511,7 @@ mod tests {
 
     #[test]
     fn a_directory_is_kept_as_written_and_anything_else_is_none() {
-        let read = |tree: &str| {
-            Session::parse(&with_tree(tree))
-                .unwrap()
-                .tabs
-                .remove(0)
-                .dirs
-        };
+        let read = |tree: &str| parsed(&with_tree(tree)).unwrap().tabs.remove(0).dirs;
         assert_eq!(read(r#"{"cwd":"C:\\work dir"}"#), [dir(r"C:\work dir")]);
         assert_eq!(
             read(r#"{"cwd":"\\\\server\\share"}"#),
@@ -583,12 +576,7 @@ mod tests {
     fn shares_a_file_gets_wrong_are_repaired_and_the_tab_is_kept() {
         let shares = |flex: &str| {
             let tree = format!(r#"{{"axis":"row"{flex},"children":[{{}},{{}}]}}"#);
-            match Session::parse(&with_tree(&tree))
-                .unwrap()
-                .tabs
-                .remove(0)
-                .shape
-            {
+            match parsed(&with_tree(&tree)).unwrap().tabs.remove(0).shape {
                 Shape::Branch { flex, .. } => flex,
                 Shape::Leaf => panic!("{tree} became one pane"),
             }
@@ -622,7 +610,7 @@ mod tests {
                 {"axis":"column","children":[{"axis":"row","children":[{"cwd":"C:\\c"}]}]}
             ]}
         ]}"#;
-        let tab = Session::parse(&with_tree(nested)).unwrap().tabs.remove(0);
+        let tab = parsed(&with_tree(nested)).unwrap().tabs.remove(0);
         assert_eq!(
             tab.shape,
             branch(
@@ -644,7 +632,7 @@ mod tests {
             }
             with_tree(&tree)
         };
-        assert_eq!(Session::parse(&nested(8)).unwrap().tabs[0].dirs.len(), 9);
+        assert_eq!(parsed(&nested(8)).unwrap().tabs[0].dirs.len(), 9);
         assert_eq!(
             refusal(&nested(40)),
             "has a tab whose tree cannot be rebuilt"
@@ -661,29 +649,32 @@ mod tests {
     }
 
     #[test]
-    fn a_file_asking_for_more_shells_than_the_limit_is_refused() {
+    fn no_more_shells_start_than_the_limit_allows() {
         let row = |panes: usize| {
             let panes = vec!["{}"; panes].join(",");
             format!(r#"{{"tree":{{"axis":"row","children":[{panes}]}}}}"#)
         };
         let of = |tabs: &[String]| format!(r#"{{"version":1,"tabs":[{}]}}"#, tabs.join(","));
 
-        let full = Session::parse(&of(&[row(MAX_PANES)])).unwrap();
+        let full = parsed(&of(&[row(MAX_PANES)])).unwrap();
         assert_eq!(full.tabs[0].dirs.len(), MAX_PANES);
         let why = refusal(&of(&[row(MAX_PANES + 1)]));
         assert_eq!(why, format!("has more than {MAX_PANES} panes"));
 
         let split = [row(MAX_PANES - 2), row(2)];
-        assert_eq!(Session::parse(&of(&split)).unwrap().tabs.len(), 2);
+        assert_eq!(parsed(&of(&split)).unwrap().tabs.len(), 2);
         let over = [row(MAX_PANES - 2), row(2), r#"{"tree":{}}"#.to_string()];
+        let salvaged = Session::parse(&of(&over)).unwrap();
         assert_eq!(
-            refusal(&of(&over)),
-            format!("has more than {MAX_PANES} panes"),
+            (salvaged.session.tabs.len(), salvaged.dropped),
+            (2, 1),
             "the limit is for the whole file, not for one tab"
         );
 
         let lone_tabs = vec![r#"{"tree":{}}"#.to_string(); 100_000];
-        assert!(Session::parse(&of(&lone_tabs)).is_err());
+        let many = Session::parse(&of(&lone_tabs)).unwrap();
+        assert_eq!(many.session.tabs.len(), MAX_PANES);
+        assert_eq!(many.dropped, 100_000 - MAX_PANES);
     }
 
     #[test]
@@ -693,7 +684,7 @@ mod tests {
 
         save_in(&dir, &three_tabs()).unwrap();
         let first = read_in(&dir).unwrap().expect("a file");
-        assert_eq!(Session::parse(&first), Ok(three_tabs()));
+        assert_eq!(parsed(&first), Ok(three_tabs()));
 
         let smaller = Session {
             tabs: vec![lone(r"C:\one")],
@@ -701,7 +692,7 @@ mod tests {
         };
         save_in(&dir, &smaller).unwrap();
         let second = read_in(&dir).unwrap().expect("a file");
-        assert_eq!(Session::parse(&second), Ok(smaller));
+        assert_eq!(parsed(&second), Ok(smaller));
 
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -720,67 +711,39 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_cannot_be_used_is_refused_and_left_exactly_as_it_was() {
-        let dir = scratch("refused");
+    fn reading_tells_bad_content_apart_from_a_file_it_could_not_open() {
+        let dir = scratch("read");
         let path = dir.join(FILE);
         let huge = vec![b' '; MAX_BYTES + 1];
-        let cases: [(&str, &[u8], &str); 5] = [
-            ("garbage", b"{ not json", "not valid JSON"),
-            (
-                "a newer version",
-                br#"{"version":2,"tabs":[]}"#,
-                "is version 2",
-            ),
+        let unusable: [(&str, &[u8], &str); 2] = [
             ("not text", &[0xff, 0xfe, 0x00, 0x7b], "is not UTF-8 text"),
             ("too large", &huge, "is larger than"),
-            ("empty", b"", "not valid JSON"),
         ];
-        for (what, bytes, why) in cases {
+        for (what, bytes, why) in unusable {
             std::fs::write(&path, bytes).unwrap();
-            let got = load(RESTORE, true, || read_in(&dir));
-            let said = got.expect_err(what);
-            assert!(said.contains(why), "{what}: {said}");
+            match read_in(&dir) {
+                Err(Refusal::Unusable(said)) => assert!(said.contains(why), "{what}: {said}"),
+                got => panic!("{what}: {got:?}"),
+            }
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "{what} was touched");
         }
 
         let mut at_the_limit = three_tabs().to_json();
         at_the_limit.push_str(&" ".repeat(MAX_BYTES - at_the_limit.len()));
         std::fs::write(&path, &at_the_limit).unwrap();
-        assert_eq!(
-            load(RESTORE, true, || read_in(&dir)),
-            Ok(Some(three_tabs()))
-        );
+        assert_eq!(read_in(&dir), Ok(Some(at_the_limit)), "one byte under");
 
+        // A directory at the file's path is the cheapest read error that is
+        // not a missing file.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        let said = load(RESTORE, true, || read_in(&dir)).expect_err("a directory");
-        assert!(said.contains("could not be read"), "{said}");
+        match read_in(&dir) {
+            Err(Refusal::Unreadable(said)) => {
+                assert!(said.contains("could not be read"), "{said}");
+            }
+            got => panic!("a directory: {got:?}"),
+        }
         assert!(path.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_session_is_loaded_only_on_a_launch_that_restores_with_the_setting_on() {
-        let text = three_tabs().to_json();
-        let file = || Ok(Some(text.clone()));
-        assert_eq!(load(RESTORE, true, file), Ok(Some(three_tabs())));
-
-        let never = || -> Result<Option<String>, String> { panic!("the file was read") };
-        let fresh = Launch { restore: false };
-        assert_eq!(load(fresh, true, never), Ok(None));
-        assert_eq!(load(RESTORE, false, never), Ok(None));
-        assert_eq!(load(fresh, false, never), Ok(None));
-
-        assert_eq!(load(RESTORE, true, || Ok(None)), Ok(None), "no file");
-        assert_eq!(
-            load(RESTORE, true, || Err(
-                "could not be read (denied)".to_string()
-            )),
-            Err("could not be read (denied)".to_string())
-        );
-        assert_eq!(
-            load(RESTORE, true, || Ok(Some("{}".to_string()))),
-            Err("has no version".to_string())
-        );
     }
 }
