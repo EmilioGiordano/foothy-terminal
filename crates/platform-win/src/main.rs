@@ -885,6 +885,9 @@ impl App {
     /// held still against an end of the list sends no mouse event.
     fn scroll_tab_drag(&mut self) -> Option<Instant> {
         let drag = self.tab_drag.filter(layout::tabs::Drag::is_moving)?;
+        // The tab can be closed, or its shell can exit, with the button still
+        // down: nothing is painted then, and this would scroll under nothing.
+        self.tabs.index_of(drag.tab())?;
         let top = drag.top(self.mouse.1 as f32);
         let first = self.side.edge_scroll(top, self.tabs.len())?;
         let now = Instant::now();
@@ -907,11 +910,11 @@ impl App {
         let Some(drag) = self.tab_drag.take().filter(layout::tabs::Drag::is_moving) else {
             return;
         };
-        if let Some((_, Some(index))) = view
-            && self.tabs.move_to(drag.tab(), index)
-        {
-            // A double click is matched by row, and the row now holds another tab.
-            self.side_click = None;
+        // A press that became a drag is not half of a double click, and the row
+        // it began on may now hold another tab.
+        self.side_click = None;
+        if let Some((_, Some(index))) = view {
+            self.tabs.move_to(drag.tab(), index);
         }
         self.settle_tab_drag();
     }
@@ -919,6 +922,7 @@ impl App {
     fn cancel_tab_drag(&mut self) -> bool {
         let moving = self.tab_drag.take().is_some_and(|drag| drag.is_moving());
         if moving {
+            self.side_click = None;
             self.settle_tab_drag();
         }
         moving
@@ -1834,6 +1838,7 @@ impl ApplicationHandler for App {
                     self.selecting = false;
                     self.end_sidebar_drag();
                     self.cancel_tab_drag();
+                    self.right_cancelled = false;
                     self.set_cursor(CursorIcon::Default);
                 }
                 self.restart_blink();
@@ -2231,7 +2236,7 @@ impl ApplicationHandler for App {
                     || self.moving.is_some()
                     || self.selecting
                     || self.resizing_sidebar
-                    || self.tab_drag.is_some();
+                    || self.tab_drag.is_some_and(|drag| drag.is_moving());
                 if !dragging {
                     self.mouse = (-1.0, -1.0);
                     if self.side_hover != Hit::Content {
