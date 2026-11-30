@@ -169,15 +169,23 @@ pub enum Shape {
 
 const MAX_SHAPE_DEPTH: usize = 32;
 
+/// A pane under this much of its branch rounds to no pixels, which leaves a
+/// live shell nobody can see or reach.
+const MIN_SHARE: f32 = 0.05;
+
 fn shares(flex: &[f32], count: usize) -> Vec<f32> {
     let sum: f32 = flex.iter().sum();
     let sound =
         flex.len() == count && sum.is_finite() && flex.iter().all(|f| f.is_finite() && *f > 0.0);
-    if sound {
-        flex.iter().map(|f| f / sum).collect()
-    } else {
-        vec![1.0 / count as f32; count]
+    if !sound {
+        return vec![1.0 / count as f32; count];
     }
+    let mut shares: Vec<f32> = flex.iter().map(|f| (f / sum).max(MIN_SHARE)).collect();
+    let total: f32 = shares.iter().sum();
+    for share in &mut shares {
+        *share /= total;
+    }
+    shares
 }
 
 // Flattening and collapsing keep the leaves in order, so a caller's per-leaf
@@ -215,10 +223,12 @@ fn repaired(shape: &Shape, depth: usize) -> Option<Shape> {
     if kept.len() == 1 {
         return kept.pop();
     }
+    // Flattening multiplies the shares, so the floor has to hold again here.
+    let flex = shares(&kept_flex, kept.len());
     Some(Shape::Branch {
         orientation: *orientation,
         children: kept,
-        flex: kept_flex,
+        flex,
     })
 }
 
@@ -389,7 +399,6 @@ impl Tree {
         let Some(parent) = self.nodes[node].parent else {
             return false;
         };
-        const MIN: f32 = 0.05;
 
         if let Kind::Branch { children, flex, .. } = &mut self.nodes[parent].kind {
             let at = children.iter().position(|&c| c == node).unwrap();
@@ -399,7 +408,8 @@ impl Tree {
                 .filter(|(i, _)| *i != at)
                 .map(|(_, f)| f)
                 .sum();
-            let target = (flex[at] + delta).clamp(MIN, 1.0 - MIN * (flex.len() - 1) as f32);
+            let target =
+                (flex[at] + delta).clamp(MIN_SHARE, 1.0 - MIN_SHARE * (flex.len() - 1) as f32);
             let applied = target - flex[at];
             if others <= 0.0 {
                 return false;
@@ -734,10 +744,11 @@ impl Tree {
             return false;
         }
 
-        const MIN: f32 = 0.05;
         let (a, b) = (id.after, id.after + 1);
         // Clamped so neither neighbour is squeezed out of existence.
-        let applied = (delta / extent).max(MIN - flex[a]).min(flex[b] - MIN);
+        let applied = (delta / extent)
+            .max(MIN_SHARE - flex[a])
+            .min(flex[b] - MIN_SHARE);
         if applied.abs() < f32::EPSILON {
             return false;
         }
@@ -1787,6 +1798,33 @@ mod tests {
             assert_close(l[&panes[0]].h, 100.0 * want[0]);
             assert_close(l[&panes[1]].y, 100.0 * want[0]);
         }
+    }
+
+    #[test]
+    fn a_share_too_small_to_see_is_lifted_until_the_pane_can_be_grabbed() {
+        let floor = AREA.w * MIN_SHARE * 0.9;
+        let two = vec![Shape::Leaf, Shape::Leaf];
+        for tiny in [1e-20f32, 1e-6, 0.001, 0.02] {
+            let (t, panes) =
+                Tree::from_shape(&branch(Horizontal, two.clone(), &[tiny, 1.0])).unwrap();
+            let l = t.layout(AREA);
+            assert!(l[&panes[0]].w >= floor, "{tiny}: {:?}", l[&panes[0]]);
+            assert_close(l[&panes[0]].w + l[&panes[1]].w, AREA.w);
+        }
+
+        let mut nested = branch(Horizontal, two.clone(), &[1e-20, 1.0]);
+        for _ in 0..6 {
+            nested = branch(Horizontal, vec![nested, Shape::Leaf], &[1e-20, 1.0]);
+        }
+        let (t, panes) = Tree::from_shape(&nested).unwrap();
+        let l = t.layout(AREA);
+        assert_eq!(panes.len(), 8);
+        let mut total = 0.0;
+        for pane in &panes {
+            assert!(l[pane].w >= 2.0, "pane {pane}: {:?}", l[pane]);
+            total += l[pane].w;
+        }
+        assert_close(total, AREA.w);
     }
 
     #[test]
