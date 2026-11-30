@@ -1308,6 +1308,28 @@ mod tests {
     }
 
     #[test]
+    fn a_row_carries_the_command_its_shell_reported_and_the_icon_for_it() {
+        let home = Path::new(r"C:\Users\ana");
+        let mut tabs = Tabs::new(Some(home.to_path_buf()));
+        let (mut active, wire) = on_a_wire(home);
+        let icon_of = |tabs: &mut Tabs, active: &Panes| tabs.items(active)[0].icon;
+        let command_of =
+            |tabs: &mut Tabs, active: &Panes| tabs.items(active)[0].command.map(str::to_string);
+        assert_eq!(icon_of(&mut tabs, &active), Icon::Place(Place::Home));
+        assert_eq!(command_of(&mut tabs, &active), None);
+
+        wire.say(b"\x1b]133;C;cmd=codex\x1b\\");
+        tabs.pump(&mut active, Instant::now());
+        assert_eq!(icon_of(&mut tabs, &active), Icon::Agent(['C', 'x']));
+        assert_eq!(command_of(&mut tabs, &active).as_deref(), Some("codex"));
+
+        wire.say(b"\x1b]133;D;0\x1b\\");
+        tabs.pump(&mut active, Instant::now());
+        assert_eq!(icon_of(&mut tabs, &active), Icon::Place(Place::Home));
+        assert_eq!(command_of(&mut tabs, &active), None);
+    }
+
+    #[test]
     fn a_running_command_takes_the_icon_over_and_gives_it_back_when_it_ends() {
         let mut meta = Meta::default();
         meta.show(

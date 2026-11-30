@@ -529,6 +529,30 @@ mod tests {
         }
     }
 
+    /// A width where the room the dot needs costs the path a whole column.
+    fn dot_sized(font_px: f32) -> Sidebar {
+        let m = metrics(font_px);
+        let window = Rect::new(0.0, 0.0, WIN.0 as f32, WIN.1 as f32);
+        let cols = |w: f32| (w / m.cell_w).floor();
+        let bites = |width: &f32| {
+            let sidebar = Sidebar {
+                width: *width,
+                collapsed: false,
+            };
+            let g = geometry(window, sidebar, 2, 0, m);
+            let w = g.path(g.rows[0]).w;
+            cols(w) > cols(w - DOT - ICON_GAP)
+        };
+        let width = (160..=380)
+            .map(|w| w as f32)
+            .find(bites)
+            .expect("a width the dot costs a column");
+        Sidebar {
+            width,
+            collapsed: false,
+        }
+    }
+
     fn item<'a>(title: &'a str, active: bool, activity: bool) -> Item<'a> {
         Item {
             title,
@@ -783,6 +807,42 @@ mod tests {
         let quiet = [item("HH", true, false), item("HH", false, false)];
         let s = shoot(32.0, wide(), &quiet, Hit::Content);
         assert_eq!(s.count(s.geo.rows[1], |p| p == ACCENT), 0);
+
+        // A path long enough to reach the dot has to stop short of it, or the
+        // two draw over each other.
+        let long = "H".repeat(200);
+        let with = [
+            item("HH", true, false),
+            Item {
+                path: &long,
+                ..item("HH", false, true)
+            },
+        ];
+        let without = [
+            item("HH", true, false),
+            Item {
+                path: &long,
+                ..item("HH", false, false)
+            },
+        ];
+        let noisy = shoot(32.0, dot_sized(32.0), &with, Hit::Content);
+        let quiet = shoot(32.0, dot_sized(32.0), &without, Hit::Content);
+        let cells = |s: &Shot| {
+            let line = s.path_line(s.geo.rows[1]);
+            (0..(line.w / s.cell.0).floor() as usize)
+                .filter(|col| {
+                    let x = line.x + *col as f32 * s.cell.0;
+                    let cell = Rect::new(x, line.y, s.cell.0, line.h);
+                    s.count(cell, |p| p == MUTED) > 0
+                })
+                .count()
+        };
+        assert!(
+            cells(&noisy) < cells(&quiet),
+            "the path kept its last cell under the dot: {} of {}",
+            cells(&noisy),
+            cells(&quiet)
+        );
     }
 
     #[test]
@@ -1054,19 +1114,20 @@ mod tests {
         assert!(s.count(name, |p| p == TITLE_ACTIVE) > 0, "no name");
         assert!(name.y > s.icon_cell(active).y, "the name is not under it");
 
-        let letters = |s: &Shot, line: Rect, ink: u32| {
-            let cols = (line.w / s.cell.0).floor() as usize;
-            (0..cols)
-                .filter(|col| {
-                    let cell = Rect::new(line.x + *col as f32 * s.cell.0, line.y, s.cell.0, line.h);
-                    s.count(cell, |p| p == ink) > 0
-                })
-                .count()
-        };
-        assert!(
-            letters(&s, name, TITLE_ACTIVE) <= RAIL_NAME,
-            "the name is longer than the rail shows"
-        );
+        // A cell small enough that the rail has room for more than the cap,
+        // or the cap is not what the truncation is being measured against.
+        let small = shoot(8.0, rail(), &items, Hit::Content);
+        let line = small.title_line(small.geo.rows[0]);
+        let room = (line.w / small.cell.0).floor() as usize;
+        assert!(room > RAIL_NAME, "the rail fits only {room} characters");
+        let inked = (0..room)
+            .filter(|col| {
+                let x = line.x + *col as f32 * small.cell.0;
+                let cell = Rect::new(x, line.y, small.cell.0, line.h);
+                small.count(cell, |p| p != ROW_ACTIVE) > 0
+            })
+            .count();
+        assert_eq!(inked, 8, "the name is not cut to eight characters");
 
         assert_eq!(s.at(noisy.x, noisy.y + 1.0), BACKGROUND, "a bar on idle");
         assert_eq!(s.count(noisy, |p| p == ACCENT), px(DOT) * px(DOT) - 4);
