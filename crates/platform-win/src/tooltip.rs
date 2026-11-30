@@ -38,7 +38,7 @@ fn state(item: &Item) -> String {
 }
 
 fn lines(p: &ChromeColors, item: &Item, tab: usize) -> Vec<(String, u32)> {
-    let mut out = vec![(item.title.to_string(), p.title_active)];
+    let mut out = vec![(item.title.to_string(), p.tip_title)];
     if !item.path.is_empty() {
         out.push((item.path.to_string(), p.muted));
     }
@@ -88,7 +88,7 @@ pub fn draw(
         win,
         box_icon,
         item.icon,
-        sidebar::icon_color(p, item.icon, item.active),
+        sidebar::icon_color(p, item.icon, false),
         p.background,
         logo.as_deref(),
     );
@@ -265,10 +265,10 @@ mod tests {
         assert_eq!(s.count(frame, |p| p == SENTINEL), 0, "a hole in the box");
         let top = Rect::new(frame.x, frame.y, frame.w, 1.0);
         assert_eq!(s.count(top, |c| c == P.muted), px(frame.w), "border");
-        assert!(s.count(frame, |c| c == P.title_active) > 0, "no title");
+        assert!(s.count(frame, |c| c == P.tip_title) > 0, "no title");
         assert!(s.count(frame, |c| c == P.title) > 0, "no state line");
         assert!(
-            s.count(frame, |c| c == sidebar::icon_color(&P, it.icon, it.active)) > 0,
+            s.count(frame, |c| c == sidebar::icon_color(&P, it.icon, false)) > 0,
             "no icon"
         );
     }

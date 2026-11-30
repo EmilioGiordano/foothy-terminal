@@ -87,9 +87,12 @@ pub(crate) const TEST_CHROME: ChromeColors = ChromeColors {
     row_active: 0x0060_4010,
     row_hover: 0x0010_4060,
     accent: 0x0000_ff40,
+    accent_active: 0x0000_c0ff,
     title_active: 0x00ff_ff00,
     title: 0x00ff_80ff,
+    tip_title: 0x00c0_ff00,
     muted: 0x0080_a0c0,
+    muted_active: 0x00a0_80c0,
     button_text: 0x0040_ffc0,
     divider: 0x00ff_4000,
     close_hover: 0x00c0_00c0,
@@ -98,8 +101,6 @@ pub(crate) const TEST_CHROME: ChromeColors = ChromeColors {
     header_idle: 0x0050_3070,
     header_text: 0x00f0_e010,
     header_text_idle: 0x0090_d0f0,
-    running: 0x00d0_d000,
-    error: 0x00d0_0000,
 };
 
 #[cfg(test)]

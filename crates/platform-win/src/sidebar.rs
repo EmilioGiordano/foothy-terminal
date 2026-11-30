@@ -241,7 +241,12 @@ impl Canvas<'_> {
         } else {
             path.w
         };
-        self.text(path.x, path.y, path_w, item.path, self.p.muted, bg);
+        let path_fg = if item.active {
+            self.p.muted_active
+        } else {
+            self.p.muted
+        };
+        self.text(path.x, path.y, path_w, item.path, path_fg, bg);
         if shows_dot {
             self.dot(geo.dot(row));
         }
@@ -262,7 +267,10 @@ impl Canvas<'_> {
         let bg = row_background(self.p, item, hovered);
         self.fill(row, bg);
         if item.active {
-            self.fill(Rect::new(row.x, row.y, RAIL_BAR, row.h), self.p.accent);
+            self.fill(
+                Rect::new(row.x, row.y, RAIL_BAR, row.h),
+                self.p.accent_active,
+            );
         }
         self.icon(geo.icon(row), item, bg);
         if item.activity && !item.active {
@@ -478,9 +486,11 @@ mod tests {
     const ROW_ACTIVE: u32 = P.row_active;
     const ROW_HOVER: u32 = P.row_hover;
     const ACCENT: u32 = P.accent;
+    const ACCENT_ACTIVE: u32 = P.accent_active;
     const TITLE_ACTIVE: u32 = P.title_active;
     const TITLE: u32 = P.title;
     const MUTED: u32 = P.muted;
+    const MUTED_ACTIVE: u32 = P.muted_active;
     const BUTTON_TEXT: u32 = P.button_text;
     const DIVIDER_COLOR: u32 = P.divider;
     const CLOSE_HOVER: u32 = P.close_hover;
@@ -962,9 +972,15 @@ mod tests {
         assert_eq!(s.count(s.title_line(active), |p| p == TITLE), 0);
         assert!(s.count(s.title_line(idle), |p| p == TITLE) > 0);
         assert_eq!(s.count(s.title_line(idle), |p| p == TITLE_ACTIVE), 0);
+        assert!(s.count(s.path_line(idle), |p| p == MUTED) > 0);
+        assert!(
+            s.count(s.path_line(active), |p| p == MUTED_ACTIVE) > 0,
+            "the active row takes the ink floored against its own colour"
+        );
+        assert_eq!(s.count(s.path_line(active), |p| p == MUTED), 0);
         for row in [idle, active] {
-            assert!(s.count(s.path_line(row), |p| p == MUTED) > 0);
             assert_eq!(s.count(s.title_line(row), |p| p == MUTED), 0);
+            assert_eq!(s.count(s.title_line(row), |p| p == MUTED_ACTIVE), 0);
         }
     }
 
@@ -1509,8 +1525,11 @@ mod tests {
         let s = shoot(20.0, rail(), &items, Hit::Content);
         let (active, noisy, quiet) = (s.geo.rows[0], s.geo.rows[1], s.geo.rows[2]);
 
-        assert_eq!(s.at(active.x, active.y + 1.0), ACCENT);
-        assert_eq!(s.at(active.x + 1.0, active.y + active.h - 1.0), ACCENT);
+        assert_eq!(s.at(active.x, active.y + 1.0), ACCENT_ACTIVE);
+        assert_eq!(
+            s.at(active.x + 1.0, active.y + active.h - 1.0),
+            ACCENT_ACTIVE
+        );
         assert_eq!(s.at(active.x + 2.0, active.y + 1.0), ROW_ACTIVE);
         assert!(
             s.count(s.icon_cell(active), |p| p == CLAUDE_MARK) > 0,
