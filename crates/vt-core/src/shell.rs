@@ -5,25 +5,61 @@ pub enum CommandState {
     Running,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Marks {
     pub state: CommandState,
     pub last_exit: Option<i32>,
+    /// Only ever set while [`CommandState::Running`].
+    pub command: Option<String>,
 }
+
+const CMD: &[u8] = b"cmd=";
+
+/// What a `cmd=` option may carry. A command line is a program's to print, so
+/// the cap is what keeps one from filling a tab row with its own text.
+const MAX_COMMAND: usize = 128;
 
 impl Marks {
     pub fn apply(&mut self, mark: &[u8]) {
         let mut fields = mark.split(|b| *b == b';');
         match fields.next() {
-            Some(b"A" | b"B") => self.state = CommandState::Idle,
-            Some(b"C") => self.state = CommandState::Running,
+            Some(b"A" | b"B") => {
+                self.state = CommandState::Idle;
+                self.command = None;
+            }
+            Some(b"C") => {
+                self.state = CommandState::Running;
+                self.command = command(mark);
+            }
             Some(b"D") => {
                 self.state = CommandState::Idle;
                 self.last_exit = fields.next().and_then(exit_code);
+                self.command = None;
             }
             _ => {}
         }
     }
+}
+
+/// `cmd=` takes everything after it: a program name may hold a semicolon, and
+/// a value that stopped at one would name a different file.
+fn command(mark: &[u8]) -> Option<String> {
+    let at = mark.windows(CMD.len()).position(|w| w == CMD)?;
+    let raw = &mark[at + CMD.len()..];
+    if raw.is_empty() || raw.len() > MAX_COMMAND {
+        return None;
+    }
+    let text = std::str::from_utf8(raw).ok()?;
+    // Checked before trimming: NEL and friends are whitespace to `trim`, and
+    // trimming first would let a C1 byte through as a leading one.
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::osc::is_format(c))
+    {
+        return None;
+    }
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn exit_code(field: &[u8]) -> Option<i32> {
@@ -102,15 +138,88 @@ mod tests {
         assert_eq!(after(&["C", "D;;"]).state, Idle);
     }
 
+    fn name(marks: &[&str]) -> Option<String> {
+        after(marks).command
+    }
+
+    #[test]
+    fn a_start_mark_carries_the_command_it_is_starting() {
+        assert_eq!(name(&["C;cmd=claude"]).as_deref(), Some("claude"));
+        assert_eq!(
+            name(&["C;cmd=cargo test -j 4"]).as_deref(),
+            Some("cargo test -j 4")
+        );
+        assert_eq!(name(&["C;aid=7;cmd=npm"]).as_deref(), Some("npm"));
+        assert_eq!(
+            name(&["C;cmd=a;b"]).as_deref(),
+            Some("a;b"),
+            "the value runs to the end of the mark"
+        );
+        assert_eq!(name(&["C;cmd=  ls  "]).as_deref(), Some("ls"));
+        assert_eq!(after(&["C;cmd=claude"]).state, Running);
+    }
+
+    #[test]
+    fn a_command_is_forgotten_the_moment_it_is_not_running() {
+        for ended in ["D;0", "D", "A", "B"] {
+            let got = after(&["C;cmd=claude", ended]);
+            assert_eq!(got.command, None, "{ended}");
+            assert_eq!(got.state, Idle, "{ended}");
+        }
+        assert_eq!(
+            name(&["C;cmd=claude", "A", "B", "C"]),
+            None,
+            "a new command"
+        );
+        assert_eq!(name(&["C;cmd=claude", "C;cmd=npm"]).as_deref(), Some("npm"));
+    }
+
+    #[test]
+    fn a_hostile_or_missing_name_leaves_the_command_running_without_one() {
+        let long = "a".repeat(MAX_COMMAND + 1);
+        let mut cases: Vec<String> = [
+            "C",
+            "C;",
+            "C;cmd=",
+            "C;cmd=   ",
+            "C;cmd=\u{7f}rm",
+            "C;cmd=\u{9b}2J",
+            "C;cmd=\u{85}x",
+            "C;cmd=a\u{202e}b.exe",
+            "C;cmd=a\u{feff}b",
+            "C;CMD=ls",
+            "C;cmdline=ls",
+        ]
+        .map(String::from)
+        .to_vec();
+        cases.push(format!("C;cmd={long}"));
+        for case in cases {
+            let got = after(&["C;cmd=before", &case]);
+            assert_eq!(got.command, None, "{case:?}");
+            assert_eq!(got.state, Running, "{case:?}");
+        }
+
+        let fits = "a".repeat(MAX_COMMAND);
+        assert_eq!(
+            name(&[&format!("C;cmd={fits}")]).as_deref(),
+            Some(&fits[..])
+        );
+
+        let mut m = Marks::default();
+        m.apply(b"C;cmd=\xff\xfe");
+        assert_eq!(m.command, None, "bytes that are not UTF-8");
+        assert_eq!(m.state, Running);
+    }
+
     #[test]
     fn anything_that_is_not_one_of_the_four_marks_changes_nothing() {
         for start in [&["C", "D;5"][..], &["D;5", "C"][..]] {
             let before = after(start);
             for other in [
                 "", ";", ";C", "AB", "CC", "Cx", "DD;0", "a", "c", "d;0", "E", "P;k=v", "L", " C",
-                "C ", "0",
+                "C ", "0", "cmd=ls", ";cmd=ls",
             ] {
-                let mut got = before;
+                let mut got = before.clone();
                 got.apply(other.as_bytes());
                 assert_eq!(got, before, "{other:?} after {start:?}");
             }
