@@ -89,9 +89,10 @@ fn show(stage: &str, term: &mut Terminal, raw: &[u8]) {
     }
     println!("take_cwd: {:?}", term.take_cwd());
     println!(
-        "command_state: {:?}, last_exit: {:?}",
+        "command_state: {:?}, last_exit: {:?}, command_name: {:?}",
         term.command_state(),
-        term.last_exit()
+        term.last_exit(),
+        term.command_name()
     );
 }
 
