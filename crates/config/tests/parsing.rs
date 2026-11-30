@@ -297,3 +297,70 @@ fn working_directory_is_kept_verbatim_and_only_under_main() {
     let elsewhere = clean("[colors-dark]\nworking-directory=C:\\x\n");
     assert_eq!(elsewhere.settings.working_directory, None);
 }
+
+#[test]
+fn the_chrome_keys_parse_in_either_colour_section() {
+    let p = clean(
+        "[colors-dark]\nsidebar-background=101010\nsidebar-text=202020\nsidebar-muted=303030\n\
+         sidebar-accent=404040\nsidebar-active=505050\nheader-focused=606060\nheader-idle=707070\n\
+         [colors-light]\nsidebar-accent = AbCdEf # mine\n",
+    );
+    assert_eq!(
+        p.dark.chrome,
+        config::ChromeOverrides {
+            sidebar_background: Some(0x10_1010),
+            sidebar_text: Some(0x20_2020),
+            sidebar_muted: Some(0x30_3030),
+            sidebar_accent: Some(0x40_4040),
+            sidebar_active: Some(0x50_5050),
+            header_focused: Some(0x60_6060),
+            header_idle: Some(0x70_7070),
+        }
+    );
+    assert_eq!(
+        p.light.chrome,
+        config::ChromeOverrides {
+            sidebar_accent: Some(0xab_cdef),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn a_chrome_key_with_a_bad_colour_is_reported_and_left_unset() {
+    for key in [
+        "sidebar-background",
+        "sidebar-text",
+        "sidebar-muted",
+        "sidebar-accent",
+        "sidebar-active",
+        "header-focused",
+        "header-idle",
+    ] {
+        let (p, problems) = parse(&format!("[colors-dark]\n{key}=blue\n"));
+        assert_eq!(p.dark.chrome, config::ChromeOverrides::default(), "{key}");
+        assert_eq!(problems.len(), 1, "{key}");
+        assert_eq!(problems[0].line, 2, "{key}");
+    }
+}
+
+#[test]
+fn a_chrome_key_outside_a_colour_section_sets_nothing() {
+    let p = clean("sidebar-accent=404040\n[main]\nheader-idle=707070\n");
+    assert_eq!(p.dark.chrome, config::ChromeOverrides::default());
+    assert_eq!(p.light.chrome, config::ChromeOverrides::default());
+}
+
+#[test]
+fn the_resolved_colours_carry_the_overrides_of_their_own_variant() {
+    let p = clean(
+        "[colors-dark]\nbackground=111111\nsidebar-accent=404040\n\
+         [colors-light]\nbackground=eeeeee\nheader-idle=707070\n",
+    );
+    let dark = p.resolve(Variant::Dark).colors.chrome;
+    assert_eq!(dark.sidebar_accent, Some(0x40_4040));
+    assert_eq!(dark.header_idle, None);
+    let light = p.resolve(Variant::Light).colors.chrome;
+    assert_eq!(light.sidebar_accent, None);
+    assert_eq!(light.header_idle, Some(0x70_7070));
+}
