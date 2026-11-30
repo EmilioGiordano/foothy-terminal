@@ -283,10 +283,9 @@ try {
 } catch { }
 "#;
 
-// A file, not the command line: CreateProcessW takes 32767 characters and the
-// script encoded whole already spends 19815 of them. Evaluated with the
-// encoding named, not dot-sourced: 5.1 reads a BOM-less .ps1 in the ANSI
-// codepage, mangling the chip glyphs, and a script file obeys ExecutionPolicy.
+// Evaluated with the encoding named, not dot-sourced: 5.1 reads a BOM-less
+// .ps1 in the ANSI codepage, mangling the chip glyphs, and a script file obeys
+// ExecutionPolicy.
 const BOOTSTRAP: &str = r#"
 try {
   Invoke-Expression ([System.IO.File]::ReadAllText('@SCRIPT@', [System.Text.Encoding]::UTF8))
@@ -324,7 +323,6 @@ pub fn script(g: &Glyphs, values: Option<&std::path::Path>) -> String {
         .replace("@VALUES@", &path)
 }
 
-/// What `-EncodedCommand` carries: it reads the script out of `path` and runs it.
 pub fn bootstrap(path: &std::path::Path) -> String {
     BOOTSTRAP.replace("@SCRIPT@", &literal(path))
 }
@@ -487,17 +485,17 @@ mod tests {
     }
 
     #[test]
-    fn the_bootstrap_reads_the_file_as_utf8_and_evaluates_what_it_read() {
+    fn the_bootstrap_names_its_encoding_and_evaluates_the_text() {
         // Measured on 5.1: a BOM-less `\u{276f}` comes back as 226,157,175 from
         // a dot-sourced .ps1 and from Get-Content, and as 10095 from ReadAllText.
         let b = bootstrap(&a_script_path());
         assert!(
             b.contains("[System.Text.Encoding]::UTF8"),
-            "the read must name its encoding: {b}"
+            "the read names no encoding: {b}"
         );
         assert!(
             b.contains("Invoke-Expression"),
-            "a script file obeys ExecutionPolicy and is read in the ANSI codepage: {b}"
+            "the text is not evaluated, it is run as a script file: {b}"
         );
     }
 
@@ -576,7 +574,6 @@ mod tests {
         );
     }
 
-    /// The script where the app puts it, so a test spawns the way a pane does.
     struct ScriptFile(std::path::PathBuf);
 
     impl ScriptFile {
