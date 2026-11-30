@@ -31,9 +31,12 @@ pub struct ChromeColors {
     pub row_active: u32,
     pub row_hover: u32,
     pub accent: u32,
+    pub accent_active: u32,
     pub title_active: u32,
     pub title: u32,
+    pub tip_title: u32,
     pub muted: u32,
+    pub muted_active: u32,
     pub button_text: u32,
     pub divider: u32,
     pub close_hover: u32,
@@ -42,8 +45,6 @@ pub struct ChromeColors {
     pub header_idle: u32,
     pub header_text: u32,
     pub header_text_idle: u32,
-    pub running: u32,
-    pub error: u32,
 }
 
 const TEXT_FLOOR: f64 = 4.5;
@@ -116,7 +117,9 @@ fn readable(ink: u32, on: &[u32], floor: f64, toward: u32) -> u32 {
     (1..STEPS)
         .map(|k| mix(ink, toward, k as f32 / STEPS as f32))
         .find(|c| worst(*c, on) >= floor)
-        .unwrap_or(toward)
+        // A mid-luminance surface can put the floor out of reach of any ink.
+        // Returning `toward` unchecked hid that behind a plausible colour.
+        .unwrap_or_else(|| strongest(&[ink, toward, 0x0000_0000, 0x00ff_ffff], on))
 }
 
 fn channels(color: u32) -> (u32, u32, u32) {
@@ -131,11 +134,6 @@ fn bluish(color: u32) -> bool {
 fn reddish(color: u32) -> bool {
     let (r, g, b) = channels(color);
     r > g && r > b
-}
-
-fn yellowish(color: u32) -> bool {
-    let (r, g, b) = channels(color);
-    r > b && g > b
 }
 
 /// A slot is not trusted to hold the hue it is named for: Solarized's bright
@@ -171,36 +169,45 @@ pub fn chrome_colors(colors: &Colors) -> ChromeColors {
     let row_hover = mix(background, tint, HOVER_TINT);
     let rows = [background, row_hover, row_active];
     let resting = [background, row_hover];
-    let ink = strong(colors, &rows);
+    let resting_ink = strong(colors, &resting);
+    let active_ink = strong(colors, &[row_active]);
+    let tip_ink = strong(colors, &[background]);
 
+    // `sidebar-active` can be set to the far end of the luminance scale from
+    // the resting rows, where no one ink reads on both: every role that is
+    // painted on a row is derived once per surface.
     let accent = o
         .sidebar_accent
-        .unwrap_or_else(|| readable(tint, &rows, MARK_FLOOR, ink));
-    let title = o.sidebar_text.unwrap_or_else(|| {
-        readable(
-            colors.foreground,
-            &resting,
-            TEXT_FLOOR,
-            strong(colors, &resting),
-        )
-    });
-    let active_ink = strong(colors, &[row_active]);
+        .unwrap_or_else(|| readable(tint, &resting, MARK_FLOOR, resting_ink));
+    let accent_active = o
+        .sidebar_accent
+        .unwrap_or_else(|| readable(tint, &[row_active], MARK_FLOOR, active_ink));
+    let title = o
+        .sidebar_text
+        .unwrap_or_else(|| readable(colors.foreground, &resting, TEXT_FLOOR, resting_ink));
     let title_active = match o.sidebar_text {
         Some(text) => readable(text, &[row_active], TEXT_FLOOR, active_ink),
         None => active_ink,
     };
+    let tip_title = match o.sidebar_text {
+        Some(text) => readable(text, &[background], TEXT_FLOOR, tip_ink),
+        None => tip_ink,
+    };
+    let faded = mix(title, background, MUTED_FADE);
     let muted = o
         .sidebar_muted
-        .unwrap_or_else(|| readable(mix(title, background, MUTED_FADE), &rows, MARK_FLOOR, ink));
+        .unwrap_or_else(|| readable(faded, &resting, MARK_FLOOR, resting_ink));
+    let muted_active = o
+        .sidebar_muted
+        .unwrap_or_else(|| readable(faded, &[row_active], MARK_FLOOR, active_ink));
     let button_text = readable(
         mix(title, background, BUTTON_FADE),
         &resting,
         TEXT_FLOOR,
-        strong(colors, &resting),
+        resting_ink,
     );
 
     let red = hued(&[p[9], p[1]], reddish, &rows, MARK_FLOOR);
-    let yellow = hued(&[p[3], p[11]], yellowish, &rows, MARK_FLOOR);
     let close_hover = mix(red, background, CLOSE_FADE);
 
     let header_focused = o.header_focused.unwrap_or(row_active);
@@ -211,9 +218,12 @@ pub fn chrome_colors(colors: &Colors) -> ChromeColors {
         row_active,
         row_hover,
         accent,
+        accent_active,
         title_active,
         title,
+        tip_title,
         muted,
+        muted_active,
         button_text,
         divider: mix(background, tint, DIVIDER_TINT),
         close_hover,
@@ -232,7 +242,5 @@ pub fn chrome_colors(colors: &Colors) -> ChromeColors {
             MARK_FLOOR,
             strong(colors, &[header_idle]),
         ),
-        running: readable(yellow, &rows, MARK_FLOOR, ink),
-        error: readable(red, &rows, MARK_FLOOR, ink),
     }
 }
