@@ -1,17 +1,7 @@
+use config::ChromeColors;
 use layout::Rect;
 use layout::tabs::{Geometry, Hit, INSET};
 use render::Renderer;
-
-use crate::{CLOSE_HOVER, DIVIDER_COLOR};
-
-pub const BACKGROUND: u32 = 0x001a_2f38;
-pub const ROW_ACTIVE: u32 = 0x0027_4a5c;
-pub const ROW_HOVER: u32 = 0x0021_404e;
-pub const ACCENT: u32 = 0x005d_c5f8;
-pub const TITLE_ACTIVE: u32 = 0x00ff_ffff;
-pub const TITLE: u32 = 0x00cf_ecf7;
-pub const MUTED: u32 = 0x0078_8f99;
-pub const BUTTON_TEXT: u32 = 0x00a9_c3cc;
 
 const DASH: usize = 4;
 const DASH_GAP: usize = 3;
@@ -91,6 +81,7 @@ struct Canvas<'a> {
     cw: f32,
     ch: f32,
     glyphs: &'a Glyphs,
+    p: &'a ChromeColors,
 }
 
 impl Canvas<'_> {
@@ -136,7 +127,7 @@ impl Canvas<'_> {
         let (x, y) = (px(x), px(y));
         let mut fill = |area| {
             self.renderer
-                .fill_area(self.buf, self.w, self.h, area, ACCENT)
+                .fill_area(self.buf, self.w, self.h, area, self.p.accent)
         };
         fill((x + 1, y, DOT - 2, DOT));
         fill((x, y + 1, DOT, DOT - 2));
@@ -166,12 +157,12 @@ impl Canvas<'_> {
     fn row(&mut self, geo: &Geometry, row: Rect, item: &Item, hover: Hit, tab: usize) {
         let close_hovered = hover == Hit::Close(tab);
         let hovered = close_hovered || hover == Hit::Row(tab);
-        let bg = row_background(item, hovered);
+        let bg = row_background(self.p, item, hovered);
         self.fill(row, bg);
 
         let y = row.y + INSET;
         if item.active {
-            self.glyph(row.x, y, self.glyphs.focus, ACCENT, bg);
+            self.glyph(row.x, y, self.glyphs.focus, self.p.accent, bg);
         } else if item.activity {
             let slack = |cell: f32| ((cell - DOT as f32) / 2.0).max(0.0);
             self.dot(row.x + slack(self.cw), y + slack(self.ch));
@@ -182,7 +173,7 @@ impl Canvas<'_> {
         let close = geo.close(row);
         let shows_close = geo.closable && (item.active || hovered);
         let title_end = if shows_close { close.x } else { right };
-        let title_fg = if item.active { TITLE_ACTIVE } else { TITLE };
+        let title_fg = if item.active { self.p.title_active } else { self.p.title };
         let title_w = title_end - text_x;
         match item.cursor {
             None => self.text(text_x, y, title_w, item.title, title_fg, bg),
@@ -194,16 +185,16 @@ impl Canvas<'_> {
                 if cols > 0 {
                     let x = text_x + (cursor - first) as f32 * self.cw;
                     let thick = (self.cw / 8.0).floor().clamp(1.0, 2.0);
-                    self.fill(Rect::new(x, y, thick, self.ch), ACCENT);
+                    self.fill(Rect::new(x, y, thick, self.ch), self.p.accent);
                 }
             }
         }
-        self.text(text_x, y + self.ch, right - text_x, item.path, MUTED, bg);
+        self.text(text_x, y + self.ch, right - text_x, item.path, self.p.muted, bg);
 
         if shows_close {
             let (fg, back) = if close_hovered {
-                self.fill(close, CLOSE_HOVER);
-                (TITLE_ACTIVE, CLOSE_HOVER)
+                self.fill(close, self.p.close_hover);
+                (self.p.close_text, self.p.close_hover)
             } else {
                 (title_fg, bg)
             };
@@ -213,12 +204,12 @@ impl Canvas<'_> {
     }
 
     fn square(&mut self, square: Rect, item: &Item, hovered: bool) {
-        let bg = row_background(item, hovered);
+        let bg = row_background(self.p, item, hovered);
         self.fill(square, bg);
         if item.active {
-            self.fill(Rect::new(square.x, square.y, RAIL_BAR, square.h), ACCENT);
+            self.fill(Rect::new(square.x, square.y, RAIL_BAR, square.h), self.p.accent);
         }
-        let fg = if item.active { TITLE_ACTIVE } else { TITLE };
+        let fg = if item.active { self.p.title_active } else { self.p.title };
         let shown = initials(item.title, self.cols(square.w));
         self.centred(square, &shown, fg, bg);
         if !item.active && item.activity {
@@ -227,7 +218,7 @@ impl Canvas<'_> {
     }
 
     fn button(&mut self, r: Rect, label: &str, keys: &str, fg: u32, hovered: bool) {
-        let bg = if hovered { ROW_HOVER } else { BACKGROUND };
+        let bg = if hovered { self.p.row_hover } else { self.p.background };
         self.fill(r, bg);
         let x = r.x + self.cw;
         let y = r.y + INSET;
@@ -237,18 +228,18 @@ impl Canvas<'_> {
         let keys_cols = keys.chars().count();
         if self.cols(width) >= label.chars().count() + KEYS_GAP + keys_cols {
             let keys_w = keys_cols as f32 * self.cw;
-            self.text(x + width - keys_w, y, keys_w, keys, MUTED, bg);
+            self.text(x + width - keys_w, y, keys_w, keys, self.p.muted, bg);
         }
     }
 }
 
-fn row_background(item: &Item, hovered: bool) -> u32 {
+fn row_background(p: &ChromeColors, item: &Item, hovered: bool) -> u32 {
     if item.active {
-        ROW_ACTIVE
+        p.row_active
     } else if hovered {
-        ROW_HOVER
+        p.row_hover
     } else {
-        BACKGROUND
+        p.background
     }
 }
 
@@ -260,6 +251,7 @@ pub fn draw(
     items: &[Item],
     hover: Hit,
     glyphs: &Glyphs,
+    p: &ChromeColors,
 ) {
     let (cw, ch) = renderer.cell_size();
     let mut c = Canvas {
@@ -270,8 +262,9 @@ pub fn draw(
         cw: cw as f32,
         ch: ch as f32,
         glyphs,
+        p,
     };
-    c.fill(geo.sidebar, BACKGROUND);
+    c.fill(geo.sidebar, p.background);
 
     for (tab, item) in items.iter().enumerate() {
         let Some(row) = geo.row(tab) else {
@@ -287,20 +280,20 @@ pub fn draw(
     let on_new_tab = hover == Hit::NewTab;
     let on_toggle = hover == Hit::Toggle;
     if geo.collapsed {
-        let bg = if on_new_tab { ROW_HOVER } else { BACKGROUND };
+        let bg = if on_new_tab { p.row_hover } else { p.background };
         c.fill(geo.new_tab, bg);
-        c.centred(geo.new_tab, "+", BUTTON_TEXT, bg);
-        let bg = if on_toggle { ROW_HOVER } else { BACKGROUND };
+        c.centred(geo.new_tab, "+", p.button_text, bg);
+        let bg = if on_toggle { p.row_hover } else { p.background };
         c.fill(geo.toggle, bg);
         let mut one = [0u8; 4];
-        c.centred(geo.toggle, glyphs.expand.encode_utf8(&mut one), MUTED, bg);
+        c.centred(geo.toggle, glyphs.expand.encode_utf8(&mut one), p.muted, bg);
     } else {
         let label = format!("+ {NEW_TAB}");
-        c.button(geo.new_tab, &label, NEW_TAB_KEYS, BUTTON_TEXT, on_new_tab);
+        c.button(geo.new_tab, &label, NEW_TAB_KEYS, p.button_text, on_new_tab);
         let label = format!("{} {COLLAPSE}", glyphs.collapse);
-        c.button(geo.toggle, &label, COLLAPSE_KEYS, MUTED, on_toggle);
+        c.button(geo.toggle, &label, COLLAPSE_KEYS, p.muted, on_toggle);
     }
-    c.dashed(geo.new_tab, DIVIDER_COLOR);
+    c.dashed(geo.new_tab, p.divider);
 
     if geo.sidebar.w >= 1.0 {
         let border = Rect::new(
@@ -309,7 +302,7 @@ pub fn draw(
             1.0,
             geo.sidebar.h,
         );
-        c.fill(border, DIVIDER_COLOR);
+        c.fill(border, p.divider);
     }
 }
 
@@ -320,6 +313,18 @@ mod tests {
 
     const SENTINEL: u32 = 0x0012_3456;
     const WIN: (usize, usize) = (900, 700);
+    const P: ChromeColors = crate::frame::TEST_CHROME;
+    const BACKGROUND: u32 = P.background;
+    const ROW_ACTIVE: u32 = P.row_active;
+    const ROW_HOVER: u32 = P.row_hover;
+    const ACCENT: u32 = P.accent;
+    const TITLE_ACTIVE: u32 = P.title_active;
+    const TITLE: u32 = P.title;
+    const MUTED: u32 = P.muted;
+    const BUTTON_TEXT: u32 = P.button_text;
+    const DIVIDER_COLOR: u32 = P.divider;
+    const CLOSE_HOVER: u32 = P.close_hover;
+    const CLOSE_TEXT: u32 = P.close_text;
 
     struct Shot {
         buf: Vec<u32>,
@@ -461,7 +466,7 @@ mod tests {
         let geo = geometry(window, sidebar, items.len(), active, metrics);
         let glyphs = Glyphs::pick(|c| renderer.has_glyph(c), 'x', '|');
         let mut buf = vec![SENTINEL; WIN.0 * WIN.1];
-        draw(&mut renderer, &mut buf, WIN, &geo, items, hover, &glyphs);
+        draw(&mut renderer, &mut buf, WIN, &geo, items, hover, &glyphs, &P);
         Shot {
             buf,
             geo,
@@ -606,7 +611,7 @@ mod tests {
             s.at(close.x + close.w - 1.0, close.y + close.h - 1.0),
             CLOSE_HOVER
         );
-        assert!(s.count(close, |p| p == TITLE_ACTIVE) > 0, "the x itself");
+        assert!(s.count(close, |p| p == CLOSE_TEXT) > 0, "the x itself");
         assert_eq!(s.bare(s.geo.rows[1]), ROW_HOVER, "only the button is red");
         let (left, _, right, _) = s.margins(close, CLOSE_HOVER);
         assert!(
@@ -956,5 +961,28 @@ mod tests {
             DOT * DOT - 4
         );
         assert_eq!(s.bare(s.geo.rows[0]), BACKGROUND);
+    }
+
+    #[test]
+    fn the_buttons_are_lettered_in_the_button_ink_and_their_hints_in_the_muted_one() {
+        let items = [item("HH", true, false)];
+        let label = |r: Rect| Rect::new(r.x + 1.0, r.y + 1.0, r.w * 0.5, r.h - 2.0);
+        let hint = |r: Rect| Rect::new(r.x + r.w * 0.6, r.y + 1.0, r.w * 0.4 - 1.0, r.h - 2.0);
+
+        let s = shoot(16.0, wide(), &items, Hit::Content);
+        let (new_tab, toggle) = (s.geo.new_tab, s.geo.toggle);
+        assert!(s.count(label(new_tab), |p| p == BUTTON_TEXT) > 0);
+        assert_eq!(s.count(label(new_tab), |p| p == MUTED), 0);
+        assert!(s.count(hint(new_tab), |p| p == MUTED) > 0, "no hint");
+        assert_eq!(s.count(hint(new_tab), |p| p == BUTTON_TEXT), 0);
+        assert!(s.count(label(toggle), |p| p == MUTED) > 0);
+        assert!(s.count(hint(toggle), |p| p == MUTED) > 0, "no hint");
+        assert_eq!(s.count(toggle, |p| p == BUTTON_TEXT), 0);
+
+        let s = shoot(20.0, rail(), &items, Hit::Content);
+        assert!(s.count(s.geo.new_tab, |p| p == BUTTON_TEXT) > 0);
+        assert_eq!(s.count(s.geo.new_tab, |p| p == MUTED), 0);
+        assert!(s.count(s.geo.toggle, |p| p == MUTED) > 0);
+        assert_eq!(s.count(s.geo.toggle, |p| p == BUTTON_TEXT), 0);
     }
 }

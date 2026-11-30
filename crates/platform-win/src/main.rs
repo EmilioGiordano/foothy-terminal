@@ -5,6 +5,7 @@
 mod chrome;
 mod clipboard;
 mod config_file;
+mod frame;
 mod overlay;
 mod palette;
 mod panes;
@@ -24,7 +25,7 @@ use input::paste::{self, Risk};
 use input::{Key, Mods};
 use layout::tabs::{Geometry, Hit, Metrics, Sidebar, TabId};
 use layout::{Direction, Divider, DividerId, DropZone, Orientation, PaneId, Rect};
-use panes::{DIVIDER_DRAW, DIVIDER_HIT, Panes};
+use panes::{DIVIDER_HIT, Panes};
 use render::{CursorLook, Renderer};
 use tabs::Tabs;
 use vt_core::{CursorShape, Scroll, SelectionType, Side, TermSize};
@@ -38,17 +39,11 @@ use winit::window::{CursorIcon, Window, WindowId};
 const FONT_PATH: &str = r"C:\Windows\Fonts\CascadiaMono.ttf";
 const LINES_PER_NOTCH: i32 = 3;
 
-const HEADER_FOCUSED: u32 = 0x0027_4a5c;
-const HEADER_IDLE: u32 = 0x001a_2f38;
-const HEADER_TEXT: u32 = 0x00cf_ecf7;
-const HEADER_TEXT_IDLE: u32 = 0x0078_8f99;
-const DIVIDER_COLOR: u32 = 0x0031_5a6d;
 const DROP_TINT: u32 = 0x004e_9ad6;
 const DROP_ALPHA: u8 = 110;
 const PREVIEW_FADE: Duration = Duration::from_millis(90);
 const PREVIEW_GLIDE: Duration = Duration::from_millis(90);
 const PREVIEW_FRAME: Duration = Duration::from_millis(8);
-const CLOSE_HOVER: u32 = 0x00b3_4a4a;
 /// Picked at runtime: a font without the glyph draws tofu instead.
 const CLOSE_GLYPHS: [char; 4] = ['×', '╳', '⨯', 'x'];
 const FOCUS_GLYPHS: [char; 3] = ['▍', '▌', '|'];
@@ -1477,6 +1472,7 @@ impl App {
             .unwrap_or_default();
         let close_glyph = self.close_glyph.to_string();
         let focus_glyph = self.focus_glyph;
+        let chrome = config::chrome_colors(&self.cfg.colors);
 
         let Some(surface) = self.surface.as_mut() else {
             return;
@@ -1499,23 +1495,6 @@ impl App {
             let is_focus = id == focus;
 
             if show && header.h > 0 {
-                let bg = if is_focus {
-                    HEADER_FOCUSED
-                } else {
-                    HEADER_IDLE
-                };
-                let fg = if is_focus {
-                    HEADER_TEXT
-                } else {
-                    HEADER_TEXT_IDLE
-                };
-                self.renderer.fill_area(
-                    &mut buffer,
-                    w,
-                    h,
-                    (header.x, header.y, header.w, header.h),
-                    bg,
-                );
                 let label = self
                     .panes
                     .panes
@@ -1528,37 +1507,19 @@ impl App {
                 } else {
                     format!(" {label}")
                 };
-
-                let (bx, by, bw, bh) = self.panes.close_button(header);
-                let label_w = bx.saturating_sub(header.x);
-                self.renderer.draw_text(
+                frame::header(
+                    &mut self.renderer,
                     &mut buffer,
-                    w,
-                    h,
-                    header.x,
-                    header.y,
-                    label_w,
-                    &text,
-                    fg,
-                    bg,
-                );
-
-                let hovered = hover_close == Some(id);
-                if hovered {
-                    self.renderer
-                        .fill_area(&mut buffer, w, h, (bx, by, bw, bh), CLOSE_HOVER);
-                }
-                let gx = self.panes.close_glyph_x(header);
-                self.renderer.draw_text(
-                    &mut buffer,
-                    w,
-                    h,
-                    gx,
-                    by,
-                    bx + bw - gx,
-                    &close_glyph,
-                    if hovered { HEADER_TEXT } else { fg },
-                    if hovered { CLOSE_HOVER } else { bg },
+                    (w, h),
+                    &self.panes,
+                    header,
+                    &frame::HeaderState {
+                        text: &text,
+                        close_glyph: &close_glyph,
+                        focused: is_focus,
+                        close_hovered: hover_close == Some(id),
+                    },
+                    &chrome,
                 );
             }
 
@@ -1569,24 +1530,13 @@ impl App {
             }
         }
 
-        for d in &self.dividers {
-            let (x, y, dw, dh) = match d.orientation {
-                Orientation::Horizontal => (
-                    (d.rect.x + d.rect.w / 2.0).round().max(0.0) as usize,
-                    d.rect.y.round().max(0.0) as usize,
-                    DIVIDER_DRAW,
-                    d.rect.h.round().max(0.0) as usize,
-                ),
-                Orientation::Vertical => (
-                    d.rect.x.round().max(0.0) as usize,
-                    (d.rect.y + d.rect.h / 2.0).round().max(0.0) as usize,
-                    d.rect.w.round().max(0.0) as usize,
-                    DIVIDER_DRAW,
-                ),
-            };
-            self.renderer
-                .fill_area(&mut buffer, w, h, (x, y, dw, dh), DIVIDER_COLOR);
-        }
+        frame::dividers(
+            &self.renderer,
+            &mut buffer,
+            (w, h),
+            &self.dividers,
+            chrome.divider,
+        );
 
         if let Some((rect, alpha, outline)) = preview {
             let area = (
@@ -1609,6 +1559,7 @@ impl App {
             &self.tabs.items(&self.panes),
             self.side_hover,
             &self.side_glyphs,
+            &chrome,
         );
 
         if let Some(open) = self.open.as_ref()
