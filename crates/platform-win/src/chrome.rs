@@ -33,7 +33,7 @@ pub fn set_opacity(hwnd: HWND, alpha: u8) {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     std::os::windows::ffi::OsStrExt::encode_wide(std::ffi::OsStr::new(s))
         .chain(std::iter::once(0))
         .collect()

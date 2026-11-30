@@ -6,6 +6,7 @@ mod chrome;
 mod clipboard;
 mod config_file;
 mod frame;
+mod instance;
 mod logo;
 mod overlay;
 mod palette;
@@ -512,6 +513,7 @@ struct App {
     /// keeps it instead of clearing it.
     status_unread: bool,
     launch: session::Launch,
+    role: instance::Role,
 }
 
 struct Opened {
@@ -565,7 +567,7 @@ fn build_renderer(font: Option<&str>, px: f32, palette: &[u32; 256]) -> anyhow::
 }
 
 impl App {
-    fn new(proxy: EventLoopProxy<()>, launch: session::Launch) -> anyhow::Result<Self> {
+    fn new(proxy: EventLoopProxy<()>, role: instance::Role) -> anyhow::Result<Self> {
         let loaded = config_file::load_from_disk();
         for problem in &loaded.problems {
             eprintln!("foothy: {problem}");
@@ -661,7 +663,8 @@ impl App {
             open: None,
             status: None,
             status_unread: false,
-            launch,
+            launch: role.launch(),
+            role,
         })
     }
 
@@ -815,7 +818,7 @@ impl App {
     // A window that never opened would save its one empty tab over the session
     // the next launch should restore.
     fn save_session(&mut self) {
-        if self.window.is_none() {
+        if !self.role.saves() || self.window.is_none() {
             return;
         }
         let session = self.tabs.snapshot(&self.panes);
@@ -2489,10 +2492,10 @@ impl ApplicationHandler for App {
 }
 
 fn main() -> anyhow::Result<()> {
+    let claim = instance::claim(config_file::dir().as_deref());
     let event_loop = EventLoop::<()>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let launch = session::Launch { restore: true };
-    let mut app = App::new(event_loop.create_proxy(), launch)?;
+    let mut app = App::new(event_loop.create_proxy(), claim.role())?;
     let out = event_loop.run_app(&mut app);
     app.save_session();
     config_file::remove_chip();
