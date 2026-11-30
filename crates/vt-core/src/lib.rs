@@ -10,7 +10,7 @@ use alacritty_terminal::term::Config;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::Processor;
 
-mod cwd;
+mod osc;
 pub mod pty;
 
 pub use alacritty_terminal::event::Event as TermEvent;
@@ -72,7 +72,7 @@ pub struct Terminal {
     parser: Processor,
     events: Receiver<Event>,
     pending: Vec<Event>,
-    cwd: cwd::Scanner,
+    osc: osc::Scanner,
     reported_cwd: Option<PathBuf>,
 }
 
@@ -107,7 +107,7 @@ impl Terminal {
             parser: Processor::new(),
             events,
             pending: Vec::new(),
-            cwd: cwd::Scanner::default(),
+            osc: osc::Scanner::default(),
             reported_cwd: None,
         }
     }
@@ -115,14 +115,14 @@ impl Terminal {
     // The parser drops OSC 7 (vte 0.15 `ansi.rs`, `osc_dispatch`), so the
     // scanner has to see the bytes itself.
     pub fn feed(&mut self, bytes: &[u8]) {
-        if let Some(dir) = self.cwd.feed(bytes) {
+        if let Some(dir) = self.osc.feed(bytes) {
             self.reported_cwd = Some(dir);
         }
         self.parser.advance(&mut self.term, bytes);
     }
 
     pub fn set_local_host(&mut self, host: Option<&str>) {
-        self.cwd.set_host(host);
+        self.osc.set_host(host);
     }
 
     pub fn take_cwd(&mut self) -> Option<PathBuf> {
