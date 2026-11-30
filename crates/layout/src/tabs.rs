@@ -103,6 +103,19 @@ impl Strip {
         self.order.swap(index, index + 1);
         true
     }
+
+    pub fn move_to(&mut self, id: TabId, index: usize) -> bool {
+        let Some(from) = self.index_of(id) else {
+            return false;
+        };
+        let to = index.min(self.order.len() - 1);
+        if from == to {
+            return false;
+        }
+        let tab = self.order.remove(from);
+        self.order.insert(to, tab);
+        true
+    }
 }
 
 impl Default for Strip {
@@ -507,6 +520,74 @@ mod tests {
         assert!(s.activate(0));
         assert!(!s.move_up(), "the first tab cannot move further up");
         assert_eq!(s.tabs(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_tab_moves_to_any_position_and_the_rest_keep_their_order() {
+        for (id, to, expected) in [
+            (1, 0, [1, 0, 2, 3]),
+            (1, 2, [0, 2, 1, 3]),
+            (1, 3, [0, 2, 3, 1]),
+            (0, 3, [1, 2, 3, 0]),
+            (0, 1, [1, 0, 2, 3]),
+            (3, 0, [3, 0, 1, 2]),
+            (3, 2, [0, 1, 3, 2]),
+            (2, 1, [0, 2, 1, 3]),
+        ] {
+            let mut s = strip_of(4);
+            assert!(s.move_to(id, to), "tab {id} to {to}");
+            assert_eq!(s.tabs(), expected, "tab {id} to {to}");
+        }
+
+        for from in 0..5 {
+            for to in 0..5 {
+                let mut s = strip_of(5);
+                let id = s.tabs()[from];
+                assert_eq!(s.move_to(id, to), from != to, "{from} to {to}");
+                assert_eq!(s.index_of(id), Some(to), "{from} to {to}");
+                let rest: Vec<TabId> = s.tabs().iter().copied().filter(|t| *t != id).collect();
+                let before: Vec<TabId> = (0..5).filter(|t| *t != id).collect();
+                assert_eq!(rest, before, "{from} to {to} shuffled the others");
+            }
+        }
+    }
+
+    #[test]
+    fn moving_a_tab_to_where_it_is_or_moving_a_stranger_changes_nothing() {
+        let mut s = strip_of(4);
+        for index in 0..4 {
+            let id = s.tabs()[index];
+            assert!(!s.move_to(id, index), "tab {id} is already at {index}");
+        }
+        assert!(!s.move_to(99, 0), "no such tab");
+        assert_eq!(s.tabs(), [0, 1, 2, 3]);
+
+        assert!(s.move_to(1, 99), "past the end is the end");
+        assert_eq!(s.tabs(), [0, 2, 3, 1]);
+        assert!(!s.move_to(1, 99), "already last");
+
+        let mut one = Strip::new();
+        assert!(!one.move_to(0, 0));
+        assert!(!one.move_to(0, 5));
+        assert_eq!(one.tabs(), [0]);
+    }
+
+    #[test]
+    fn the_active_tab_is_the_same_tab_wherever_a_move_puts_it() {
+        let mut s = strip_of(4);
+        assert!(s.activate(1));
+        assert!(s.move_to(1, 3), "the active tab itself");
+        assert_eq!(s.active(), 1);
+        assert_eq!(s.active_index(), 3);
+
+        assert!(s.move_to(3, 0), "a tab that jumps over the active one");
+        assert_eq!(s.tabs(), [3, 0, 2, 1]);
+        assert_eq!(s.active(), 1);
+        assert!(s.move_to(1, 0));
+        assert_eq!(s.active(), 1);
+        assert_eq!(s.active_index(), 0);
+        assert!(s.select_next());
+        assert_eq!(s.active(), 3, "next follows the new order");
     }
 
     #[test]
