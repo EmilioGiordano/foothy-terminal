@@ -18,5 +18,6 @@ layout = { path = "../layout" }
 portable-pty.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
+png.workspace = true
 anyhow.workspace = true
 windows-sys.workspace = true
