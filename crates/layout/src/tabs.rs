@@ -113,13 +113,16 @@ impl Default for Strip {
 
 pub const MIN_WIDTH: f32 = 160.0;
 pub const MAX_WIDTH: f32 = 380.0;
-pub const DEFAULT_WIDTH: f32 = 216.0;
-pub const COLLAPSED_WIDTH: f32 = 132.0;
+pub const DEFAULT_WIDTH: f32 = 232.0;
+pub const COLLAPSED_WIDTH: f32 = 76.0;
 pub const PAD_X: f32 = 6.0;
 pub const PAD_Y: f32 = 8.0;
 pub const ROW_GAP: f32 = 2.0;
 pub const BORDER: f32 = 1.0;
 pub const INSET: f32 = 4.0;
+pub const ICON_GAP: f32 = 2.0;
+pub const DOT: f32 = 6.0;
+pub const RAIL_BAR: f32 = 2.0;
 pub const TOOLTIP_GAP: f32 = 10.0;
 pub const TOOLTIP_PAD: f32 = 6.0;
 
@@ -186,8 +189,7 @@ pub struct Geometry {
     pub new_tab: Rect,
     pub toggle: Rect,
     pub edge: Option<Rect>,
-    close_w: f32,
-    close_h: f32,
+    cell: (f32, f32),
 }
 
 fn inside(r: Rect, x: f32, y: f32) -> bool {
@@ -217,8 +219,8 @@ pub fn geometry(
     let (x, w, row_h, button_h) = if sidebar.collapsed {
         (
             side.x + PAD_X,
-            (side.w - 2.0 * PAD_X - BORDER).max(0.0),
-            metrics.cell_h + 2.0 * INSET,
+            (side.w - 2.0 * PAD_X).max(0.0),
+            2.0 * metrics.cell_h + ICON_GAP + 2.0 * INSET,
             metrics.cell_h + 2.0 * INSET,
         )
     } else {
@@ -267,8 +269,7 @@ pub fn geometry(
                 side.h,
             )
         }),
-        close_w: metrics.cell_w + PAD_X,
-        close_h: metrics.cell_h,
+        cell: (metrics.cell_w, metrics.cell_h),
     }
 }
 
@@ -278,8 +279,46 @@ impl Geometry {
     }
 
     pub fn close(&self, row: Rect) -> Rect {
-        let w = self.close_w.min(row.w);
-        Rect::new(row.right() - w, row.y + INSET, w, self.close_h)
+        let w = (self.cell.0 + PAD_X).min(row.w);
+        Rect::new(row.right() - w, row.y + INSET, w, self.cell.1)
+    }
+
+    /// Two cells wide, so the agent monogram fits inside it.
+    pub fn icon(&self, row: Rect) -> Rect {
+        let wanted = 2.0 * self.cell.0;
+        let x = if self.collapsed {
+            row.x + ((row.w - wanted) / 2.0).max(0.0)
+        } else {
+            row.x + RAIL_BAR + INSET
+        };
+        let w = wanted.min((row.right() - x).max(0.0));
+        Rect::new(x, row.y + INSET, w, self.cell.1)
+    }
+
+    /// Beside the icon when the sidebar is open, under it in the rail.
+    pub fn title(&self, row: Rect) -> Rect {
+        if self.collapsed {
+            let y = row.y + INSET + self.cell.1 + ICON_GAP;
+            let w = (row.w - 2.0 * ICON_GAP).max(0.0);
+            return Rect::new(row.x + ICON_GAP, y, w, self.cell.1);
+        }
+        let icon = self.icon(row);
+        let x = (icon.right() + INSET).min(row.right());
+        Rect::new(x, icon.y, (row.right() - INSET - x).max(0.0), self.cell.1)
+    }
+
+    pub fn path(&self, row: Rect) -> Rect {
+        let title = self.title(row);
+        Rect::new(title.x, title.y + self.cell.1, title.w, self.cell.1)
+    }
+
+    pub fn dot(&self, row: Rect) -> Rect {
+        if self.collapsed {
+            return Rect::new(row.right() - DOT - ICON_GAP, row.y + ICON_GAP, DOT, DOT);
+        }
+        let path = self.path(row);
+        let y = path.y + ((self.cell.1 - DOT) / 2.0).max(0.0);
+        Rect::new(path.right() - DOT, y, DOT, DOT)
     }
 
     pub fn tooltip(
@@ -548,8 +587,8 @@ mod tests {
     #[test]
     fn the_expanded_sidebar_and_the_content_tile_the_window() {
         let g = geometry(WINDOW, Sidebar::default(), 1, 0, METRICS);
-        assert_eq!(g.sidebar, Rect::new(0.0, 0.0, 216.0, 700.0));
-        assert_eq!(g.content, Rect::new(216.0, 0.0, 984.0, 700.0));
+        assert_eq!(g.sidebar, Rect::new(0.0, 0.0, 232.0, 700.0));
+        assert_eq!(g.content, Rect::new(232.0, 0.0, 968.0, 700.0));
         assert_eq!(content(WINDOW, Sidebar::default()), g.content);
         assert!(!g.collapsed);
     }
@@ -568,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn the_collapsed_sidebar_is_132_wide_whatever_the_stored_width() {
+    fn the_collapsed_sidebar_is_a_76_pixel_rail_whatever_the_stored_width() {
         let g = geometry(WINDOW, rail(), 3, 0, METRICS);
         assert_eq!(g.sidebar, Rect::new(0.0, 0.0, COLLAPSED_WIDTH, 700.0));
         assert_eq!(
@@ -583,8 +622,8 @@ mod tests {
     fn the_window_origin_carries_into_every_rectangle() {
         let window = Rect::new(100.0, 50.0, 1000.0, 600.0);
         let g = geometry(window, Sidebar::default(), 2, 0, METRICS);
-        assert_eq!(g.sidebar, Rect::new(100.0, 50.0, 216.0, 600.0));
-        assert_eq!(g.content, Rect::new(316.0, 50.0, 784.0, 600.0));
+        assert_eq!(g.sidebar, Rect::new(100.0, 50.0, 232.0, 600.0));
+        assert_eq!(g.content, Rect::new(332.0, 50.0, 768.0, 600.0));
         assert_eq!(g.rows[0].x, 100.0 + PAD_X);
         assert_eq!(g.rows[0].y, 50.0 + PAD_Y);
         assert_eq!(g.toggle.bottom(), 650.0 - PAD_Y);
@@ -608,27 +647,83 @@ mod tests {
         assert_eq!(g.first, 0);
         for (i, row) in g.rows.iter().enumerate() {
             assert_eq!(row.x, PAD_X, "row {i}");
-            assert_eq!(row.w, 216.0 - 2.0 * PAD_X - BORDER, "row {i}");
+            assert_eq!(row.w, 232.0 - 2.0 * PAD_X - BORDER, "row {i}");
             assert_eq!(row.h, ROW_H, "row {i}");
             assert_eq!(row.y, PAD_Y + i as f32 * (ROW_H + ROW_GAP), "row {i}");
         }
     }
 
     #[test]
-    fn collapsed_rows_are_one_line_wide_enough_for_an_icon_and_a_path_tail() {
+    fn a_rail_row_is_64_by_48_with_the_icon_over_the_name() {
         let g = geometry(WINDOW, rail(), 3, 0, METRICS);
         assert_eq!(g.sidebar.w, COLLAPSED_WIDTH);
         assert_eq!(g.rows.len(), 3);
-        let row_h = 19.0 + 2.0 * INSET;
+        let button_h = 19.0 + 2.0 * INSET;
         for (i, row) in g.rows.iter().enumerate() {
             assert_eq!(row.x, PAD_X, "row {i}");
-            assert_eq!(row.w, COLLAPSED_WIDTH - 2.0 * PAD_X - BORDER, "row {i}");
-            assert_eq!(row.h, row_h, "row {i}");
-            assert_eq!(row.y, PAD_Y + i as f32 * (row_h + ROW_GAP), "row {i}");
+            assert_eq!((row.w, row.h), (64.0, 48.0), "row {i}");
+            assert_eq!(row.y, PAD_Y + i as f32 * (48.0 + ROW_GAP), "row {i}");
         }
-        assert_eq!((g.new_tab.w, g.new_tab.h), (g.rows[0].w, row_h));
-        assert_eq!((g.toggle.w, g.toggle.h), (g.rows[0].w, row_h));
+        assert_eq!((g.new_tab.w, g.new_tab.h), (g.rows[0].w, button_h));
+        assert_eq!((g.toggle.w, g.toggle.h), (g.rows[0].w, button_h));
         assert_eq!(g.new_tab.x, PAD_X);
+
+        let row = g.rows[0];
+        let icon = g.icon(row);
+        assert_eq!(icon.w, 2.0 * METRICS.cell_w, "two cells for a monogram");
+        assert_eq!(icon.h, METRICS.cell_h);
+        assert_eq!(icon.y, row.y + INSET);
+        assert_eq!(
+            icon.x - row.x,
+            row.right() - icon.right(),
+            "the icon is off centre: {icon:?} in {row:?}"
+        );
+        let name = g.title(row);
+        assert_eq!(name.y, icon.bottom() + ICON_GAP);
+        assert_eq!(name.bottom(), row.bottom() - INSET);
+        assert!(
+            name.w >= 4.0 * METRICS.cell_w,
+            "no room for a name: {name:?}"
+        );
+        let dot = g.dot(row);
+        assert_eq!(dot.right(), row.right() - ICON_GAP);
+        assert_eq!(dot.y, row.y + ICON_GAP);
+        assert_eq!((dot.w, dot.h), (DOT, DOT));
+    }
+
+    #[test]
+    fn an_open_row_puts_the_icon_left_of_the_title_with_the_path_under_it() {
+        let g = geometry(WINDOW, Sidebar::default(), 3, 0, METRICS);
+        let row = g.rows[1];
+        let icon = g.icon(row);
+        assert_eq!(icon.x, row.x + RAIL_BAR + INSET);
+        assert_eq!((icon.w, icon.h), (2.0 * METRICS.cell_w, METRICS.cell_h));
+
+        let title = g.title(row);
+        assert_eq!(title.y, icon.y);
+        assert!(title.x >= icon.right(), "the title runs over the icon");
+        assert_eq!(title.right(), row.right() - INSET);
+        let path = g.path(row);
+        assert_eq!((path.x, path.w), (title.x, title.w));
+        assert_eq!(path.y, title.bottom());
+        assert!(path.bottom() <= row.bottom(), "{path:?} leaves {row:?}");
+        let dot = g.dot(row);
+        assert_eq!(dot.right(), path.right());
+        assert!(dot.y >= path.y && dot.bottom() <= path.bottom(), "{dot:?}");
+        assert!(dot.x > g.close(row).x, "the dot is under the close button");
+    }
+
+    #[test]
+    fn a_row_narrower_than_the_icon_keeps_every_part_inside_it() {
+        let window = Rect::new(0.0, 0.0, 30.0, 700.0);
+        for sidebar in [Sidebar::default(), rail()] {
+            let g = geometry(window, sidebar, 2, 0, METRICS);
+            let row = g.rows[0];
+            for part in [g.icon(row), g.title(row), g.path(row), g.close(row)] {
+                assert!(part.w >= 0.0, "{part:?} {sidebar:?}");
+                assert!(part.right() <= row.right(), "{part:?} {sidebar:?}");
+            }
+        }
     }
 
     const CELL: (f32, f32) = (METRICS.cell_w, METRICS.cell_h);
@@ -698,7 +793,7 @@ mod tests {
         let g = geometry(WINDOW, Sidebar::default(), 2, 0, METRICS);
         assert_eq!(g.new_tab.h, 19.0 + 2.0 * INSET);
         assert_eq!(g.new_tab.x, PAD_X);
-        assert_eq!(g.new_tab.w, 216.0 - 2.0 * PAD_X - BORDER);
+        assert_eq!(g.new_tab.w, 232.0 - 2.0 * PAD_X - BORDER);
     }
 
     #[test]
@@ -799,11 +894,11 @@ mod tests {
         let (x, y) = centre(g.toggle);
         assert_eq!(g.hit(x, y), Hit::Toggle);
         assert_eq!(
-            g.hit(131.0, 350.0),
+            g.hit(COLLAPSED_WIDTH - 1.0, 350.0),
             Hit::Blank,
             "the sidebar border is inert"
         );
-        assert_eq!(g.hit(132.0, 350.0), Hit::Content);
+        assert_eq!(g.hit(COLLAPSED_WIDTH, 350.0), Hit::Content);
     }
 
     #[test]
@@ -828,22 +923,22 @@ mod tests {
     fn the_edge_straddles_the_border_and_wins_over_what_it_overlaps() {
         let g = geometry(WINDOW, Sidebar::default(), 2, 0, METRICS);
         let edge = g.edge.unwrap();
-        assert_eq!(edge, Rect::new(212.0, 0.0, 8.0, 700.0));
+        assert_eq!(edge, Rect::new(228.0, 0.0, 8.0, 700.0));
 
         let row_y = g.rows[0].y + INSET + 2.0;
-        assert_eq!(g.hit(212.0, row_y), Hit::Edge, "inside the sidebar");
-        assert_eq!(g.hit(216.0, row_y), Hit::Edge, "on the first content pixel");
-        assert_eq!(g.hit(219.9, row_y), Hit::Edge, "inside the content");
-        assert_eq!(g.hit(220.0, row_y), Hit::Content, "past the hit area");
-        assert_eq!(g.hit(211.0, 500.0), Hit::Blank, "short of the hit area");
-        assert_eq!(g.hit(214.0, 699.0), Hit::Edge, "the whole height");
+        assert_eq!(g.hit(228.0, row_y), Hit::Edge, "inside the sidebar");
+        assert_eq!(g.hit(232.0, row_y), Hit::Edge, "on the first content pixel");
+        assert_eq!(g.hit(235.9, row_y), Hit::Edge, "inside the content");
+        assert_eq!(g.hit(236.0, row_y), Hit::Content, "past the hit area");
+        assert_eq!(g.hit(227.0, 500.0), Hit::Blank, "short of the hit area");
+        assert_eq!(g.hit(230.0, 699.0), Hit::Edge, "the whole height");
     }
 
     #[test]
     fn the_edge_follows_the_width() {
         let g = geometry(WINDOW, expanded(300.0), 1, 0, METRICS);
         assert_eq!(g.hit(300.0, 100.0), Hit::Edge);
-        assert_eq!(g.hit(216.0, 100.0), Hit::Blank);
+        assert_eq!(g.hit(232.0, 100.0), Hit::Blank);
         let (cx, cy) = centre(g.close(g.rows[0]));
         assert!(
             cx < g.edge.unwrap().x,
