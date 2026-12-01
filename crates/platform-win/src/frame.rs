@@ -97,6 +97,7 @@ pub(crate) const TEST_CHROME: ChromeColors = ChromeColors {
     divider: 0x00ff_4000,
     close_hover: 0x00c0_00c0,
     close_text: 0x00e0_ffe0,
+    danger: 0x00ff_6060,
     header_focused: 0x0030_5070,
     header_idle: 0x0050_3070,
     header_text: 0x00f0_e010,

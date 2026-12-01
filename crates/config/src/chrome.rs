@@ -41,6 +41,7 @@ pub struct ChromeColors {
     pub divider: u32,
     pub close_hover: u32,
     pub close_text: u32,
+    pub danger: u32,
     pub header_focused: u32,
     pub header_idle: u32,
     pub header_text: u32,
@@ -209,6 +210,12 @@ pub fn chrome_colors(colors: &Colors) -> ChromeColors {
 
     let red = hued(&[p[9], p[1]], reddish, &rows, MARK_FLOOR);
     let close_hover = mix(red, background, CLOSE_FADE);
+    let danger = readable(
+        hued(&[p[9], p[1]], reddish, &[background], TEXT_FLOOR),
+        &[background],
+        TEXT_FLOOR,
+        tip_ink,
+    );
 
     let header_focused = o.header_focused.unwrap_or(row_active);
     let header_idle = o.header_idle.unwrap_or(background);
@@ -228,6 +235,7 @@ pub fn chrome_colors(colors: &Colors) -> ChromeColors {
         divider: mix(background, tint, DIVIDER_TINT),
         close_hover,
         close_text: strong(colors, &[close_hover]),
+        danger,
         header_focused,
         header_idle,
         header_text: readable(
