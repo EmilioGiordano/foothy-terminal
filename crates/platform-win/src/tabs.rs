@@ -210,7 +210,7 @@ impl Tabs {
         let mut front = None;
         let mut background = HashMap::new();
         let mut meta = HashMap::new();
-        for (id, (name, panes)) in ids.into_iter().zip(tabs) {
+        for (id, (name, mut panes)) in ids.into_iter().zip(tabs) {
             meta.insert(
                 id,
                 Meta {
@@ -220,6 +220,7 @@ impl Tabs {
                 },
             );
             if id == shown {
+                panes.shown();
                 front = Some(panes);
             } else {
                 background.insert(id, panes);
@@ -369,6 +370,7 @@ impl Tabs {
         self.rename_confirm();
         self.background
             .insert(was, std::mem::replace(active, incoming));
+        active.shown();
         if let Some(meta) = self.meta.get_mut(&now) {
             meta.activity = false;
             meta.unseen = false;
@@ -433,6 +435,7 @@ impl Tabs {
         let now = self.strip.active();
         if let Some(incoming) = self.background.remove(&now) {
             *active = incoming;
+            active.shown();
         }
         if let Some(meta) = self.meta.get_mut(&now) {
             meta.activity = false;
@@ -514,6 +517,7 @@ impl Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent;
     use crate::panes::fake::{Wire, report, wired};
     use crate::panes::{Pane, TAIL_GRACE};
     use portable_pty::CommandBuilder;
@@ -536,6 +540,7 @@ mod tests {
             number: 1,
             title: tag.to_string(),
             cwd: Some(dir(tag)),
+            agent: Default::default(),
         }
     }
 
@@ -1764,6 +1769,59 @@ mod tests {
         assert!(tabs.pump(&mut active, Instant::now()).flagged);
     }
 
+    const ID: &str = "91d8dce8-4bf0-4390-b4f1-c6dac4301076";
+
+    fn waiting_for(id: Option<&str>) -> (Panes, Wire) {
+        let (mut panes, wire) = on_a_wire(Path::new(r"C:\Users\ana"));
+        panes.panes.get_mut(&0).unwrap().agent = agent::State::restored(agent::Saved {
+            agent: agent::Agent::Claude,
+            id: id.map(str::to_string),
+        });
+        crate::panes::fake::held(&mut panes);
+        (panes, wire)
+    }
+
+    fn resume_line(id: &str) -> Vec<u8> {
+        format!("claude --resume {id}\r").into_bytes()
+    }
+
+    #[test]
+    fn the_tab_on_screen_resumes_its_agents_and_a_hidden_one_waits_its_turn() {
+        let (front, shown) = waiting_for(Some(ID));
+        let (back, hidden) = waiting_for(Some(ID));
+        let built = vec![(None, front), (None, back)];
+        let (mut tabs, mut active) = Tabs::restored(None, built, 0).unwrap();
+        let second = tabs.id_at(1).unwrap();
+
+        shown.say(b"PS C:\\Users\\ana> \x1b]133;A\x1b\\");
+        hidden.say(b"PS C:\\Users\\ana> \x1b]133;A\x1b\\");
+        tabs.pump(&mut active, Instant::now());
+        assert_eq!(shown.written.taken(), resume_line(ID));
+        assert_eq!(hidden.written.taken(), b"", "that tab is not on screen");
+
+        assert!(tabs.activate(&mut active, second));
+        assert_eq!(hidden.written.taken(), resume_line(ID));
+    }
+
+    #[test]
+    fn a_hidden_tab_shown_because_its_neighbour_closed_resumes_its_agents() {
+        let (back, hidden) = waiting_for(None);
+        let built = vec![(None, tagged("a")), (None, back)];
+        let (mut tabs, mut active) = Tabs::restored(None, built, 0).unwrap();
+        let first = tabs.id_at(0).unwrap();
+
+        hidden.say(b"PS C:\\Users\\ana> \x1b]133;A\x1b\\");
+        tabs.pump(&mut active, Instant::now());
+        assert_eq!(hidden.written.taken(), b"");
+
+        assert!(tabs.close(&mut active, first));
+        assert_eq!(
+            hidden.written.taken(),
+            b"claude --continue",
+            "with no id to run, the line waits for a human"
+        );
+    }
+
     #[test]
     fn a_session_saved_and_restored_is_the_session_that_was_saved() {
         let root =
@@ -1778,6 +1836,10 @@ mod tests {
         let split = active.split(layout::DropZone::Right).expect("a split");
         let mut right = bare("right");
         right.cwd = Some(root.join("right"));
+        right.agent = agent::State::restored(agent::Saved {
+            agent: agent::Agent::Claude,
+            id: Some(ID.to_string()),
+        });
         active.panes.insert(split, right);
         let divider = Panes::divider_at(&active.dividers(AREA), 400.0, 300.0).expect("a divider");
         assert!(active.drag(divider.id, -200.0, AREA));
@@ -1788,6 +1850,11 @@ mod tests {
         let saved = tabs.snapshot(&active);
         assert_eq!(names(&saved), ["notes", "-"]);
         assert_eq!(saved.tabs[1].dirs.len(), 2);
+        assert_eq!(
+            saved.tabs[1].agents[1].as_ref().map(|s| s.agent),
+            Some(agent::Agent::Claude),
+            "the pane running an agent is the one that saves it"
+        );
 
         session::save_in(&root, &saved).unwrap();
         let text = session::read_in(&root)
