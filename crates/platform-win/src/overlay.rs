@@ -533,8 +533,6 @@ pub fn confirm(
         Some(p.row_active),
         bg,
     );
-    // Outlined, never filled: the irreversible button must not be the prettiest
-    // thing on the panel.
     button(r, buf, win, l.close, l.cell, q.label(), p.danger, None, bg);
 
     let (rx, ry, rw, rh) = match q.focus() {
