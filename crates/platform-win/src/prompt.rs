@@ -306,6 +306,23 @@ try {
     }
   }
 } catch { }
+@PSRL@
+"#;
+
+// Only a module already in the session: Set-PSReadLineOption would import
+// PSReadLine into one that had removed it.
+const PSRL: &str = r#"
+if (Get-Module PSReadLine) {
+  & {
+    $e = [char]27
+    $c = @{ @PAIRS@ }
+    # One key per call: a colour key an older PSReadLine does not know throws
+    # and applies none of the hashtable it arrived in.
+    foreach ($k in @($c.Keys)) {
+      try { Set-PSReadLineOption -Colors @{ $k = $c[$k] } } catch { }
+    }
+  }
+}
 "#;
 
 // Evaluated with the encoding named, not dot-sourced: 5.1 reads a BOM-less
@@ -334,11 +351,24 @@ fn literal(path: &std::path::Path) -> String {
     path.display().to_string().replace('\'', "''")
 }
 
+fn psreadline(colors: &config::Colors) -> String {
+    let inks = config::shell_inks(colors);
+    if inks.is_empty() {
+        return String::new();
+    }
+    let pairs: Vec<String> = inks
+        .iter()
+        .map(|(key, color)| format!("'{key}' = \"${{e}}[38;2;{}m\"", rgb(*color)))
+        .collect();
+    PSRL.replace("@PAIRS@", &pairs.join("; "))
+}
+
 /// The PowerShell that replaces the stock `PS C:\...>` prompt.
-pub fn script(g: &Glyphs, values: Option<&std::path::Path>) -> String {
+pub fn script(g: &Glyphs, values: Option<&std::path::Path>, colors: &config::Colors) -> String {
     let f = fragments(g);
     let path = values.map(literal).unwrap_or_default();
     TEMPLATE
+        .replace("@PSRL@", &psreadline(colors))
         .replace("@PATH_ON@", &f[0])
         .replace("@PATH_OFF@", &f[1])
         .replace("@BRANCH_ON@", &f[2])
@@ -480,7 +510,7 @@ mod tests {
 
     #[test]
     fn every_placeholder_is_filled_in() {
-        let s = script(&Glyphs::pick(cascadia), None);
+        let s = script(&Glyphs::pick(cascadia), None, &test_colors());
         assert!(
             placeholders(&s).is_empty(),
             "a placeholder survived: {:?}",
@@ -504,7 +534,7 @@ mod tests {
         let arg = encoded_command(&bootstrap(&path));
         assert!(arg.len() < ROOM, "{} characters of command line", arg.len());
         assert!(
-            encoded_command(&script(&Glyphs::pick(nerd), Some(&path))).len() > ROOM,
+            encoded_command(&script(&Glyphs::pick(nerd), Some(&path), &test_colors())).len() > ROOM,
             "the script now fits on a command line and this proves nothing"
         );
     }
@@ -533,7 +563,7 @@ mod tests {
     #[test]
     fn the_escape_is_written_so_powershell_cannot_read_it_as_an_index() {
         // "$e[38;..." would be parsed as indexing $e; "${e}[38;..." cannot be.
-        let s = script(&Glyphs::pick(cascadia), None);
+        let s = script(&Glyphs::pick(cascadia), None, &test_colors());
         assert!(s.contains("${e}["));
         assert!(!s.contains("$e["));
     }
@@ -550,7 +580,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let size = TermSize::new(100, 20);
-        let file = ScriptFile::new(&script(&Glyphs::pick(cascadia), None));
+        let file = ScriptFile::new(&script(&Glyphs::pick(cascadia), None, &test_colors()));
         let mut cmd = portable_pty::CommandBuilder::new("powershell.exe");
         cmd.args([
             "-NoLogo",
@@ -634,7 +664,7 @@ mod tests {
 
     impl Session {
         fn start() -> Self {
-            Self::running(&script(&Glyphs::pick(cascadia), None))
+            Self::running(&script(&Glyphs::pick(cascadia), None, &test_colors()))
         }
 
         fn running(script: &str) -> Self {
@@ -799,7 +829,7 @@ mod tests {
     fn powershell_without_psreadline_still_reads_lines_and_says_how_they_ended() {
         use vt_core::CommandState::Idle;
 
-        let ours = script(&Glyphs::pick(cascadia), None);
+        let ours = script(&Glyphs::pick(cascadia), None, &test_colors());
         let mut s = Session::running(&format!("Remove-Module PSReadLine\n{ours}"));
         s.wait("the first prompt", |s| s.at("B").len() == 1);
 
@@ -813,6 +843,45 @@ mod tests {
             None,
             "no start mark, so no command name, and the rest still works"
         );
+        s.enter("echo psrl-$($null -ne (Get-Module PSReadLine))");
+        s.wait("the module to be reported", |s| {
+            s.term.screen_text().contains("psrl-False")
+                || s.term.screen_text().contains("psrl-True")
+        });
+        assert!(
+            !s.term.screen_text().contains("psrl-True"),
+            "the token colours imported the module this test removed"
+        );
+
+        s.enter("exit");
+        s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
+    }
+
+    #[test]
+    fn powershell_takes_the_token_colours_the_script_sets() {
+        let colors = test_colors();
+        let raised = config::shell_inks(&colors);
+        let (key, color) = raised
+            .iter()
+            .find(|(k, _)| *k == "Parameter")
+            .expect("the parameter ink is readable on this background");
+        let want = format!(
+            "{key}-[38;2;{};{};{}m",
+            (color >> 16) & 0xff,
+            (color >> 8) & 0xff,
+            color & 0xff
+        );
+
+        let mut s = Session::running(&script(&Glyphs::pick(cascadia), None, &colors));
+        s.wait("the first prompt", |s| s.at("B").len() == 1);
+        // Substring(1) drops the escape: printed whole it would be acted on.
+        s.enter("echo Parameter-$((Get-PSReadLineOption).ParameterColor.Substring(1))");
+        s.wait("the colour to be reported", |s| s.at("B").len() == 2);
+        assert!(
+            s.term.screen_text().contains(&want),
+            "powershell kept another colour; wanted {want} in {:?}",
+            s.term.screen_text()
+        );
 
         s.enter("exit");
         s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
@@ -822,7 +891,7 @@ mod tests {
     fn powershell_running_the_script_twice_marks_each_command_once() {
         use vt_core::CommandState::Idle;
 
-        let ours = script(&Glyphs::pick(cascadia), None);
+        let ours = script(&Glyphs::pick(cascadia), None, &test_colors());
         let mut s = Session::running(&format!("{ours}\n{ours}"));
         s.wait("the first prompt", |s| s.at("B").len() == 1);
 
@@ -875,8 +944,8 @@ mod tests {
     #[test]
     fn the_chip_names_nothing_but_sentinels() {
         // A real colour baked in here is a chip that cannot follow the theme.
-        let s = script(&Glyphs::pick(nerd), None);
-        let named = truecolors(&s);
+        let g = Glyphs::pick(nerd);
+        let named = truecolors(&fragments(&g).concat());
         assert!(!named.is_empty(), "the chip names no colour at all");
         for c in named {
             assert!(config::SENTINELS.contains(&c), "{c:#08x} is not a sentinel");
@@ -884,18 +953,94 @@ mod tests {
     }
 
     #[test]
+    fn the_only_real_colours_in_the_script_are_the_token_inks() {
+        let colors = test_colors();
+        let inks = config::shell_inks(&colors);
+        assert!(!inks.is_empty(), "this background needs no ink raised");
+        let allowed: Vec<u32> = config::SENTINELS
+            .iter()
+            .copied()
+            .chain(inks.iter().map(|(_, c)| *c))
+            .collect();
+        for c in truecolors(&script(&Glyphs::pick(nerd), None, &colors)) {
+            assert!(allowed.contains(&c), "{c:#08x} is neither");
+        }
+    }
+
+    #[test]
+    fn a_raised_token_goes_out_as_one_well_formed_truecolor_sgr() {
+        let colors = test_colors();
+        let s = script(&Glyphs::pick(nerd), None, &colors);
+        for (key, color) in config::shell_inks(&colors) {
+            let want = format!(
+                "'{key}' = \"${{e}}[38;2;{};{};{}m\"",
+                (color >> 16) & 0xff,
+                (color >> 8) & 0xff,
+                color & 0xff
+            );
+            assert!(s.contains(&want), "no {want} in\n{s}");
+        }
+    }
+
+    #[test]
+    fn a_background_every_token_reads_on_gets_no_powershell_at_all() {
+        let mut colors = test_colors();
+        colors.background = 0x0000_0000;
+        for slot in colors.palette.iter_mut().take(16) {
+            *slot = 0x00ff_ffff;
+        }
+        assert!(config::shell_inks(&colors).is_empty());
+        let s = script(&Glyphs::pick(nerd), None, &colors);
+        assert!(
+            !s.contains("Set-PSReadLineOption"),
+            "a theme that needs nothing still carries the block:\n{s}"
+        );
+    }
+
+    #[test]
+    fn the_tokens_are_only_set_when_psreadline_is_already_loaded() {
+        // Set-PSReadLineOption imports the module, so an unguarded call would
+        // bring PSReadLine back into a session that removed it.
+        let s = script(&Glyphs::pick(nerd), None, &test_colors());
+        let at = s.find("Set-PSReadLineOption").expect("no call at all");
+        assert!(
+            s[..at].contains("if (Get-Module PSReadLine) {"),
+            "the call is not behind the guard:\n{s}"
+        );
+    }
+
+    #[test]
+    fn each_token_goes_in_on_a_call_of_its_own() {
+        // A hashtable holding one key an older PSReadLine does not know throws
+        // and applies none of the rest: measured on 2.0.0 with InlinePrediction.
+        let s = script(&Glyphs::pick(nerd), None, &test_colors());
+        let at = s.find("Set-PSReadLineOption").expect("no call at all");
+        let line = s[at..].lines().next().unwrap_or_default();
+        assert!(
+            line.contains("-Colors @{ $k = $c[$k] }"),
+            "the call takes more than one key: {line}"
+        );
+    }
+
+    #[test]
     fn the_chip_is_the_same_bytes_whatever_the_style() {
         // Inverse is an alias table over these bytes, not a byte stream of its
         // own: a chip in scrollback has to be able to change style.
         let g = Glyphs::pick(nerd);
-        assert!(!script(&g, None).contains("${e}[7m"), "reverse survived");
-        assert!(!script(&g, None).contains("${e}[39m"), "a default ink");
+        assert!(
+            !script(&g, None, &test_colors()).contains("${e}[7m"),
+            "reverse survived"
+        );
+        assert!(
+            !script(&g, None, &test_colors()).contains("${e}[39m"),
+            "a default ink"
+        );
     }
 
     #[test]
     fn the_chevron_is_an_indexed_colour() {
         let g = Glyphs::pick(cascadia);
-        let s = script(&g, None);
+        let s = script(&g, None, &test_colors());
         assert!(
             s.contains(&format!("${{e}}[36m{}", g.chevron)),
             "the chevron is not indexed cyan:\n{s}"
@@ -927,7 +1072,7 @@ mod tests {
     #[test]
     fn the_pill_sentinel_is_both_the_cap_ink_and_the_fill() {
         let g = Glyphs::pick(nerd);
-        let s = script(&g, None);
+        let s = script(&g, None, &test_colors());
         assert!(s.contains(&format!("${{e}}[38;2;1;2;240m{}", g.pill_left)));
         assert!(s.contains("${e}[48;2;1;2;240m"));
         assert!(s.contains(&format!("${{e}}[38;2;1;2;240m{}", g.pill_right)));
@@ -936,9 +1081,9 @@ mod tests {
     #[test]
     fn the_values_path_goes_in_as_a_literal_a_quote_cannot_escape() {
         let path = std::path::Path::new(r"C:\it's\chip.conf");
-        let s = script(&Glyphs::pick(nerd), Some(path));
+        let s = script(&Glyphs::pick(nerd), Some(path), &test_colors());
         assert!(s.contains(r"'C:\it''s\chip.conf'"), "{s}");
-        let bare = script(&Glyphs::pick(nerd), None);
+        let bare = script(&Glyphs::pick(nerd), None, &test_colors());
         assert!(bare.contains("__footChipFile = ''"), "{bare}");
     }
 
@@ -1153,7 +1298,7 @@ mod tests {
 
     #[test]
     fn the_encoded_command_only_uses_characters_no_shell_has_to_quote() {
-        let s = script(&Glyphs::pick(nerd), None);
+        let s = script(&Glyphs::pick(nerd), None, &test_colors());
         let encoded = encoded_command(&s);
         assert!(
             encoded
@@ -1189,7 +1334,7 @@ mod diagnostics {
         let g = Glyphs::pick(|c| !CASCADIA_LACKS.contains(&c));
         let values = std::env::var("FOOTWIN_VALUES").ok().map(PathBuf::from);
         let out = std::env::var("FOOTWIN_DUMP").expect("set FOOTWIN_DUMP to a path");
-        std::fs::write(&out, script(&g, values.as_deref())).unwrap();
+        std::fs::write(&out, script(&g, values.as_deref(), &test_colors())).unwrap();
         if let Ok(path) = std::env::var("FOOTWIN_DUMP_BOOTSTRAP") {
             // Absolute, not canonical: a \\?\ prefix is not something .NET
             // Framework's ReadAllText opens. The probe runs from another

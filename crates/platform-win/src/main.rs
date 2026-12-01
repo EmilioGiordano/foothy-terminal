@@ -64,7 +64,11 @@ fn prompt_command_in(
         return None;
     }
     let glyphs = prompt::Glyphs::pick(has_glyph);
-    let text = prompt::script(&glyphs, Some(&dir.join(config_file::chip_file())));
+    let text = prompt::script(
+        &glyphs,
+        Some(&dir.join(config_file::chip_file())),
+        &cfg.colors,
+    );
     let path = dir.join(config_file::script_file());
     if let Err(e) = config_file::save_script_in(dir, &text) {
         eprintln!("foothy: could not write {}: {e}", path.display());
@@ -3182,7 +3186,11 @@ mod tests {
             ..Default::default()
         };
         let unused = std::env::temp_dir().join("foothy-test-prompt-off");
-        assert_eq!(prompt_command_in(&off, |_| false, &unused), None);
+        assert_eq!(
+            prompt_command_in(&off, |_| false, &unused),
+            None,
+            "prompt=off must reach the shell with no script, so no token colours either"
+        );
         assert!(!unused.exists(), "prompt=off must not write a script");
     }
 }
