@@ -47,8 +47,6 @@ pub struct Salvaged {
 const ROW: &str = "row";
 const COLUMN: &str = "column";
 
-/// `agent` and `session` are left out when there is nothing to say, so a build
-/// that does not know them reads the file it would have written.
 fn leaf_json(cwd: Option<String>, agent: Option<&Saved>) -> Value {
     let mut leaf = json!({ "cwd": cwd });
     if let Some(saved) = agent {

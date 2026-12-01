@@ -7,7 +7,6 @@ pub enum Agent {
     Agy,
 }
 
-/// What `session.json` carries for one pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
     pub agent: Agent,
@@ -43,7 +42,6 @@ impl Agent {
             .find(|agent| key == agent.key())
     }
 
-    /// Whether this CLI lets a live session be tied to an exact id.
     pub fn identifiable(self) -> bool {
         matches!(self, Self::Claude)
     }
@@ -80,8 +78,7 @@ pub fn session_id(raw: &str) -> Option<&str> {
     rest.is_empty().then_some(raw)
 }
 
-/// The binary names are literals on purpose: the id is the only part that comes
-/// from a file another program wrote.
+/// The binary names are literals: the id is the only part a file we did not write supplies.
 pub fn resume(saved: &Saved) -> Line {
     let exact = |text: String| Line { text, enter: true };
     let guess = |text: &str| Line {
