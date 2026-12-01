@@ -17,13 +17,8 @@ pub fn sessions_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".claude").join("sessions"))
 }
 
-/// The id of the claude session running under `shell`, read from its own
-/// registry file. Walks the process table: called when a command starts, never
-/// from a timer (docs/02 §3: idle costs 0% CPU).
-pub fn claude_id(shell: u32) -> Option<String> {
-    claude_id_in(&sessions_dir()?, shell)
-}
-
+/// Walks the process table on every read burst of a running agent, which is what the `LOOKS`
+/// budget bounds; never from a timer (docs/02 §3: idle costs 0% CPU).
 pub fn claude_id_in(dir: &Path, shell: u32) -> Option<String> {
     crate::process::children_of(&[shell])
         .into_iter()
@@ -62,11 +57,11 @@ fn read_capped(path: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::{Command, Stdio};
+pub(crate) mod fixture {
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
 
-    fn sleeper() -> std::process::Child {
+    pub fn sleeper() -> Child {
         Command::new("ping.exe")
             .args(["-n", "60", "127.0.0.1"])
             .stdin(Stdio::null())
@@ -76,16 +71,28 @@ mod tests {
             .expect("spawn ping.exe")
     }
 
-    fn scratch(tag: &str) -> PathBuf {
+    pub fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("foothy-agent-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn record(pid: u32, start: &str, id: &str) -> String {
+    pub fn record(pid: u32, start: &str, id: &str) -> String {
         format!(r#"{{"pid":{pid},"sessionId":"{id}","procStart":"{start}","kind":"interactive"}}"#)
     }
+
+    pub fn registered(dir: &Path, pid: u32, id: &str) {
+        let created = super::created_at(pid).expect("the creation time of a live child");
+        let text = record(pid, &created.to_string(), id);
+        std::fs::write(dir.join(format!("{pid}.json")), text).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture::{record, scratch, sleeper};
+    use super::*;
 
     const ID: &str = "91d8dce8-4bf0-4390-b4f1-c6dac4301076";
 

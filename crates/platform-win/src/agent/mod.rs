@@ -3,11 +3,14 @@ mod probe;
 
 pub use policy::{Agent, Line, Saved, resume, session_id};
 
+#[cfg(test)]
+pub(crate) use probe::fixture;
+
+use std::path::PathBuf;
+
 use vt_core::{CommandState, Terminal};
 
-/// Attempts at reading the registry of one run. The file appears a moment after
-/// the command starts, so the first look usually misses, and this is what keeps
-/// a `claude` that registers nothing from walking the process table for ever.
+/// A claude that registers nothing must not walk the process table for ever.
 const LOOKS: u32 = 64;
 
 struct Live {
@@ -21,25 +24,38 @@ struct Restored {
     line: Option<Line>,
 }
 
-#[derive(Default)]
 pub struct State {
     live: Option<Live>,
     restored: Option<Restored>,
+    sessions: Option<PathBuf>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            live: None,
+            restored: None,
+            sessions: probe::sessions_dir(),
+        }
+    }
 }
 
 impl State {
     pub fn restored(saved: Saved) -> Self {
         Self {
-            live: None,
             restored: Some(Restored {
                 line: Some(resume(&saved)),
                 saved,
             }),
+            ..Self::default()
         }
     }
 
-    /// What `session.json` should carry for this pane: the agent running now,
-    /// or the one it was restored for while its shell has run nothing since.
+    #[cfg(test)]
+    pub(crate) fn sessions_in(&mut self, dir: PathBuf) {
+        self.sessions = Some(dir);
+    }
+
     pub fn saved(&self) -> Option<Saved> {
         match self.live.as_ref() {
             Some(live) => Some(Saved {
@@ -64,6 +80,7 @@ impl State {
             self.live = None;
             return;
         };
+        let dir = self.sessions.as_deref();
         let live = match self.live.as_mut() {
             Some(live) if live.agent == agent => live,
             _ => self.live.insert(Live {
@@ -75,13 +92,12 @@ impl State {
         if live.id.is_some() || !agent.identifiable() || live.looks >= LOOKS {
             return;
         }
-        if let Some(shell) = shell {
+        if let (Some(shell), Some(dir)) = (shell, dir) {
             live.looks += 1;
-            live.id = probe::claude_id(shell);
+            live.id = probe::claude_id_in(dir, shell);
         }
     }
 
-    /// The line to type, once the shell has printed a prompt to type it at.
     pub fn due(&mut self, term: &Terminal) -> Option<Line> {
         if !term.prompt_seen() {
             return None;
@@ -212,9 +228,63 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_looks_for_a_session_where_claude_writes_one() {
+        let dir = State::default().sessions.expect("a sessions directory");
+        assert!(
+            dir.ends_with(std::path::Path::new(".claude").join("sessions")),
+            "{dir:?} is not where claude registers a run"
+        );
+        assert!(
+            State::restored(saved(Claude, None)).sessions.is_some(),
+            "a restored pane looks there too"
+        );
+    }
+
+    #[test]
+    fn the_session_of_a_running_claude_is_read_under_its_own_shell_and_then_kept() {
+        let dir = fixture::scratch("state");
+        let mut child = fixture::sleeper();
+        let pid = child.id();
+        fixture::registered(&dir, pid, ID);
+
+        let mut t = term();
+        start(&mut t, "claude");
+        let mut state = State::default();
+        state.sessions_in(dir.clone());
+        state.observe(&t, Some(std::process::id()));
+        let found = state.saved();
+        let first = state.live.as_ref().expect("a live agent").looks;
+
+        let _ = child.kill();
+        let _ = child.wait();
+        std::fs::remove_file(dir.join(format!("{pid}.json"))).unwrap();
+        state.observe(&t, Some(std::process::id()));
+
+        assert_eq!(
+            found,
+            Some(saved(Claude, Some(ID))),
+            "the id the registry names"
+        );
+        assert_eq!(first, 1, "the first look found it");
+        assert_eq!(
+            state.saved(),
+            Some(saved(Claude, Some(ID))),
+            "a later look must not take the id away"
+        );
+        assert_eq!(
+            state.live.as_ref().expect("a live agent").looks,
+            1,
+            "nothing is walked once the id is known"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn looking_for_the_session_gives_up_rather_than_walking_for_ever() {
+        let dir = fixture::scratch("budget");
         let mut t = term();
         let mut state = State::default();
+        state.sessions_in(dir.clone());
         start(&mut t, "claude");
         // A pid no process can have: every look fails and none of them finds an
         // id, which is the only case that runs the budget down.
@@ -224,6 +294,7 @@ mod tests {
         let looks = state.live.as_ref().expect("a live agent").looks;
         assert_eq!(looks, LOOKS);
         assert_eq!(state.saved(), Some(saved(Claude, None)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
