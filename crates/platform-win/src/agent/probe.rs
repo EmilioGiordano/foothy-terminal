@@ -100,6 +100,17 @@ mod tests {
         assert!(mine > 0, "a FILETIME of 0 is no answer");
         assert!(its >= mine, "the child was started after this process");
         assert_eq!(created_at(0xffff_fffe), None, "a pid that does not exist");
+
+        // The value claude writes is a FILETIME: 100 ns ticks since 1601. Both
+        // halves of it, in the right order, or a record will never match.
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let now = (unix.as_secs() + 11_644_473_600) * 10_000_000;
+        assert!(
+            its.abs_diff(now) < 60 * 10_000_000,
+            "{its} is not a creation time of a moment ago ({now})"
+        );
     }
 
     #[test]
