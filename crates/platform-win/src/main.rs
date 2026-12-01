@@ -8,6 +8,7 @@ mod config_file;
 mod frame;
 mod instance;
 mod logo;
+mod modal;
 mod overlay;
 mod palette;
 mod panes;
@@ -273,6 +274,7 @@ fn tab_menu_row(hit: Hit) -> Option<usize> {
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const CWD_SAVE_FLOOR: Duration = Duration::from_secs(1);
 const TAB_SCROLL_EVERY: Duration = Duration::from_millis(150);
+const RUNNING_CHECK_FLOOR: Duration = Duration::from_millis(150);
 
 fn is_double_click(last: Option<(Instant, usize)>, now: Instant, row: usize) -> bool {
     last.is_some_and(|(at, on)| on == row && now.duration_since(at) < DOUBLE_CLICK)
@@ -301,10 +303,43 @@ fn warning_for(risk: Risk, text: &str) -> Option<String> {
     }
 }
 
+fn due(last: Option<Instant>, now: Instant, floor: Duration) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= floor)
+}
+
 // A pane that reports a different directory on every line would otherwise
 // write the session at the output's rate (docs/02 §3: bounded work per turn).
 fn cwd_save_due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|at| now.duration_since(at) >= CWD_SAVE_FLOOR)
+    due(last, now, CWD_SAVE_FLOOR)
+}
+
+/// Walking the process table costs a few milliseconds, and a noisy pane wakes
+/// the loop far more often than this (docs/02 §3: bounded work per turn).
+fn running_check_due(last: Option<Instant>, now: Instant) -> bool {
+    due(last, now, RUNNING_CHECK_FLOOR)
+}
+
+/// No wildcard arm: a new target cannot compile without saying whether the
+/// question is about one tab or the whole window.
+fn only_tab(target: modal::Target) -> Option<TabId> {
+    match target {
+        modal::Target::Tab(id) => Some(id),
+        modal::Target::Window => None,
+    }
+}
+
+/// Keys the confirmation answers to. Everything else is dropped: while it is
+/// open nothing reaches the panes.
+fn confirm_key(key: &WKey, mods: Mods) -> Option<modal::Key> {
+    Some(match key {
+        WKey::Named(NamedKey::Escape) => modal::Key::Esc,
+        WKey::Named(NamedKey::Enter) => modal::Key::Enter,
+        WKey::Named(NamedKey::Space) => modal::Key::Space,
+        WKey::Character(c) if c == " " => modal::Key::Space,
+        WKey::Named(NamedKey::Tab) if mods.shift => modal::Key::BackTab,
+        WKey::Named(NamedKey::Tab) => modal::Key::Tab,
+        _ => return None,
+    })
 }
 
 fn translate(key: &WKey, text: Option<&str>) -> Option<Key> {
@@ -499,6 +534,9 @@ struct App {
     /// from this, so the user's own colours stay on top of the candidate.
     files: config::Partial,
     pins: config_file::Pins,
+    confirm: modal::Confirm,
+    /// When the process table was last walked for the open question.
+    checked_running: Option<Instant>,
     current_theme: Option<String>,
     state: config_file::State,
     /// ~86 theme files: built on the first open and kept, so opening the
@@ -656,6 +694,8 @@ impl App {
             cfg,
             files: loaded.files,
             pins: loaded.pins,
+            confirm: modal::Confirm::default(),
+            checked_running: None,
             current_theme,
             state,
             themes: None,
@@ -1124,40 +1164,162 @@ impl App {
         }
     }
 
-    /// `(panes, tabs)` with a command running, by the same rule `close_tab`
-    /// uses: a live shell with a child of its own.
-    fn running(&self) -> (usize, usize) {
-        let per_tab: Vec<Vec<u32>> = (0..self.tabs.len())
+    /// Per tab, the panes with a command running, by the same rule the native
+    /// dialog used: a live shell with a child of its own. One walk of the
+    /// process table serves every tab.
+    fn running_tabs(&self, only: Option<TabId>) -> Vec<(TabId, Vec<panes::Shell>)> {
+        let per_tab: Vec<(TabId, Vec<panes::Shell>)> = (0..self.tabs.len())
             .filter_map(|index| self.tabs.id_at(index))
-            .map(|id| self.tabs.shell_pids(&self.panes, id))
+            .filter(|id| only.is_none_or(|wanted| wanted == *id))
+            .map(|id| (id, self.tabs.shells(&self.panes, id)))
             .collect();
-        let shells: Vec<u32> = per_tab.concat();
-        let busy = process::busy_among(&shells);
-        let tabs = per_tab
+        let pids: Vec<u32> = per_tab
             .iter()
-            .filter(|shells| shells.iter().any(|pid| busy.contains(pid)))
-            .count();
-        (busy.len(), tabs)
+            .flat_map(|(_, shells)| shells.iter().map(|shell| shell.pid))
+            .collect();
+        let busy = process::busy_among(&pids);
+        per_tab
+            .into_iter()
+            .map(|(id, shells)| {
+                let running = shells
+                    .into_iter()
+                    .filter(|shell| busy.contains(&shell.pid))
+                    .collect();
+                (id, running)
+            })
+            .filter(|(_, running): &(TabId, Vec<panes::Shell>)| !running.is_empty())
+            .collect()
+    }
+
+    fn still_running(&self, target: modal::Target) -> bool {
+        !self.running_tabs(only_tab(target)).is_empty()
+    }
+
+    /// The duration is read here, once: the panel does not tick.
+    fn question(&mut self, target: modal::Target) -> Option<modal::Question> {
+        let found = self.running_tabs(only_tab(target));
+        let (first, _) = *found.first()?;
+        let now = Instant::now();
+        let running = found
+            .iter()
+            .flat_map(|(_, shells)| shells)
+            .map(|shell| modal::Running {
+                command: shell.command.clone(),
+                elapsed: shell.started.map(|at| now.duration_since(at)),
+            })
+            .collect();
+        // Named only while one tab holds every running pane: with more, the
+        // sentence counts them instead.
+        let tab = if found.len() == 1 {
+            self.tabs.title(&self.panes, first).to_string()
+        } else {
+            String::new()
+        };
+        modal::Question::new(target, &tab, found.len(), running)
+    }
+
+    /// `Proceed` when there was nothing to ask about, or the window was told
+    /// not to ask again.
+    fn ask(&mut self, target: modal::Target) -> modal::Ask {
+        let Some(question) = self.question(target) else {
+            return modal::Ask::Proceed;
+        };
+        let asked = self.confirm.ask(question);
+        if asked == modal::Ask::Asked {
+            self.checked_running = Some(Instant::now());
+            self.redraw_soon();
+        }
+        asked
+    }
+
+    fn resolve(&mut self, outcome: modal::Outcome, event_loop: &ActiveEventLoop) {
+        match outcome {
+            modal::Outcome::Stay | modal::Outcome::Cancel => self.redraw_soon(),
+            modal::Outcome::Close(modal::Target::Window) => event_loop.exit(),
+            modal::Outcome::Close(modal::Target::Tab(id)) => self.close_tab_now(id, event_loop),
+        }
+    }
+
+    /// Answered between the question and here: the tab may be gone, and the
+    /// command may have ended on its own.
+    fn recheck_confirm(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(target) = self.confirm.pending().map(modal::Question::target) else {
+            return;
+        };
+        // `Tabs::close` answers false for a tab it does not hold as well as for
+        // the last one, and the last one exits the window.
+        if let modal::Target::Tab(id) = target
+            && self.tabs.index_of(id).is_none()
+        {
+            self.confirm.forget();
+            self.redraw_soon();
+            return;
+        }
+        let now = Instant::now();
+        if !running_check_due(self.checked_running, now) {
+            return;
+        }
+        self.checked_running = Some(now);
+        match self.confirm.recheck(self.still_running(target)) {
+            modal::Outcome::Stay => {}
+            answered => self.resolve(answered, event_loop),
+        }
+    }
+
+    fn confirm_hit(&self) -> Option<modal::Hit> {
+        let question = self.confirm.pending()?;
+        let panel = overlay::confirm_box(self.window_px(), self.renderer.cell_size(), question)?;
+        panel.hit(self.mouse.0, self.mouse.1)
+    }
+
+    /// While a question is open nothing reaches the panes, the palette or the
+    /// sidebar. Returns true when the event was the question's.
+    fn confirm_event(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) -> bool {
+        match event {
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && let Some(key) = confirm_key(&event.logical_key, self.mods)
+                {
+                    let outcome = self.confirm.key(key);
+                    self.resolve(outcome, event_loop);
+                }
+                true
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let outcome = self.confirm.click(self.confirm_hit());
+                self.resolve(outcome, event_loop);
+                true
+            }
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => true,
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse = (position.x, position.y);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn close_window(&mut self, event_loop: &ActiveEventLoop) {
-        let (panes, tabs) = self.running();
-        if panes > 0 {
-            let question = tabs::close_window_message(panes, tabs);
-            if !chrome::confirm(self.hwnd as _, "Close window", &question) {
-                return;
-            }
+        if self.ask(modal::Target::Window) == modal::Ask::Asked {
+            return;
         }
         event_loop.exit();
     }
 
     fn close_tab(&mut self, id: TabId, event_loop: &ActiveEventLoop) {
-        let shells = self.tabs.shell_pids(&self.panes, id);
-        if !process::children_of(&shells).is_empty() {
-            let question = tabs::close_message(self.tabs.title(&self.panes, id));
-            if !chrome::confirm(self.hwnd as _, "Close tab", &question) {
-                return;
-            }
+        if self.ask(modal::Target::Tab(id)) == modal::Ask::Asked {
+            return;
+        }
+        self.close_tab_now(id, event_loop);
+    }
+
+    fn close_tab_now(&mut self, id: TabId, event_loop: &ActiveEventLoop) {
+        if self.tabs.index_of(id).is_none() {
+            return;
         }
         if !self.tabs.close(&mut self.panes, id) {
             event_loop.exit();
@@ -1920,6 +2082,10 @@ impl App {
             );
         }
 
+        if let Some(question) = self.confirm.pending() {
+            overlay::confirm(&mut self.renderer, &mut buffer, (w, h), question, &chrome);
+        }
+
         let _ = buffer.present();
         self.dirty = false;
     }
@@ -1985,6 +2151,9 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.confirm.pending().is_some() && self.confirm_event(&event, event_loop) {
+            return;
+        }
         if self.open.is_some() && self.palette_event(&event, event_loop) {
             return;
         }
@@ -2430,6 +2599,8 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+
+        self.recheck_confirm(event_loop);
 
         let tip = self.arm_tooltip();
 
@@ -3097,6 +3268,39 @@ mod tests {
             Some(DropZone::Bottom)
         );
         assert_eq!(arrow_zone(&WKey::Named(NamedKey::Enter)), None);
+    }
+
+    #[test]
+    fn the_confirmation_answers_only_its_own_keys() {
+        let plain = Mods::default();
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        for (key, want) in [
+            (named(NamedKey::Escape), modal::Key::Esc),
+            (named(NamedKey::Enter), modal::Key::Enter),
+            (named(NamedKey::Space), modal::Key::Space),
+            (ch(" "), modal::Key::Space),
+            (named(NamedKey::Tab), modal::Key::Tab),
+        ] {
+            assert_eq!(confirm_key(&key, plain), Some(want), "{key:?}");
+        }
+        assert_eq!(
+            confirm_key(&named(NamedKey::Tab), shift),
+            Some(modal::Key::BackTab)
+        );
+        // A stray letter must not answer: y and n are not buttons here.
+        for key in [
+            named(NamedKey::ArrowDown),
+            named(NamedKey::Backspace),
+            named(NamedKey::F4),
+            ch("y"),
+            ch("n"),
+            ch("w"),
+        ] {
+            assert_eq!(confirm_key(&key, plain), None, "{key:?}");
+        }
     }
 
     #[test]
