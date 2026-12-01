@@ -41,7 +41,9 @@ fn scan(parents: &[u32], mut matched: impl FnMut(&PROCESSENTRY32W)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     fn sleeper() -> std::process::Child {
         Command::new("ping.exe")
@@ -73,5 +75,38 @@ mod tests {
         );
         assert!(alone.is_empty(), "childless parents reported: {alone:?}");
         assert!(nobody.is_empty(), "an empty list must walk nothing");
+    }
+
+    #[test]
+    fn a_child_that_exits_stops_naming_its_parent() {
+        // Not this process as the parent: other tests spawn shells of their
+        // own under it, and their children would answer for ours.
+        let mut shell = Command::new("cmd.exe")
+            .args(["/d", "/q", "/k"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd.exe");
+        let pid = shell.id();
+        let mut stdin = shell.stdin.take().expect("a pipe to cmd.exe");
+        writeln!(stdin, "ping.exe -n 2 127.0.0.1").expect("write to cmd.exe");
+
+        let wait_until = |busy: bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while busy_among(&[pid]).contains(&pid) != busy {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {pid} to be {}",
+                    if busy { "busy" } else { "idle" }
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_until(true);
+        wait_until(false);
+
+        let _ = shell.kill();
+        let _ = shell.wait();
     }
 }
