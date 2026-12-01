@@ -93,6 +93,11 @@ impl State {
             return;
         }
         if let (Some(shell), Some(dir)) = (shell, dir) {
+            // claude creates the directory on its first run, so a stat that spent a
+            // look would leave no budget for the moment it appears.
+            if !dir.is_dir() {
+                return;
+            }
             live.looks += 1;
             live.id = probe::claude_id_in(dir, shell);
         }
@@ -295,6 +300,36 @@ mod tests {
         assert_eq!(looks, LOOKS);
         assert_eq!(state.saved(), Some(saved(Claude, None)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sessions_directory_that_is_not_there_costs_no_walk_and_no_budget() {
+        let root = fixture::scratch("late");
+        let dir = root.join("sessions");
+        let mut t = term();
+        let mut state = State::default();
+        state.sessions_in(dir.clone());
+        start(&mut t, "claude");
+        for _ in 0..LOOKS + 10 {
+            state.observe(&t, Some(std::process::id()));
+        }
+        let kept = state.live.as_ref().expect("a live agent").looks;
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = fixture::sleeper();
+        fixture::registered(&dir, child.id(), ID);
+        state.observe(&t, Some(std::process::id()));
+        let found = state.saved();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(kept, 0, "a directory that is not there is never walked");
+        assert_eq!(
+            found,
+            Some(saved(Claude, Some(ID))),
+            "the budget must still be whole when claude creates the directory"
+        );
     }
 
     #[test]
