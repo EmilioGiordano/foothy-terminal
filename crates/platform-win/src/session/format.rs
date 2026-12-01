@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use layout::{Orientation, Shape, Tree};
 use serde_json::{Value, json};
 
+use crate::agent::{self, Saved};
 use crate::config_file;
 
 pub const FILE: &str = "session.json";
@@ -26,6 +27,8 @@ pub struct Tab {
     pub shape: Shape,
     /// One per leaf of `shape`, in leaf order.
     pub dirs: Vec<Option<PathBuf>>,
+    /// One per entry of `dirs`, in the same order.
+    pub agents: Vec<Option<Saved>>,
     pub focus: usize,
 }
 
@@ -44,9 +47,22 @@ pub struct Salvaged {
 const ROW: &str = "row";
 const COLUMN: &str = "column";
 
-fn node_json(shape: &Shape, dirs: &mut impl Iterator<Item = Option<String>>) -> Value {
+/// `agent` and `session` are left out when there is nothing to say, so a build
+/// that does not know them reads the file it would have written.
+fn leaf_json(cwd: Option<String>, agent: Option<&Saved>) -> Value {
+    let mut leaf = json!({ "cwd": cwd });
+    if let Some(saved) = agent {
+        leaf["agent"] = json!(saved.agent.key());
+        if let Some(id) = saved.id.as_deref().and_then(agent::session_id) {
+            leaf["session"] = json!(id);
+        }
+    }
+    leaf
+}
+
+fn node_json(shape: &Shape, leaves: &mut impl Iterator<Item = Value>) -> Value {
     match shape {
-        Shape::Leaf => json!({ "cwd": dirs.next().flatten() }),
+        Shape::Leaf => leaves.next().unwrap_or_else(|| leaf_json(None, None)),
         Shape::Branch {
             orientation,
             children,
@@ -56,17 +72,25 @@ fn node_json(shape: &Shape, dirs: &mut impl Iterator<Item = Option<String>>) -> 
                 Orientation::Horizontal => ROW,
                 Orientation::Vertical => COLUMN,
             };
-            let children: Vec<Value> = children.iter().map(|c| node_json(c, dirs)).collect();
+            let children: Vec<Value> = children.iter().map(|c| node_json(c, leaves)).collect();
             json!({ "axis": axis, "flex": flex, "children": children })
         }
     }
 }
 
-fn node(
-    value: &Value,
-    dirs: &mut Vec<Option<PathBuf>>,
-    budget: &mut usize,
-) -> Result<Shape, String> {
+/// A field this build cannot make sense of costs the agent and nothing else:
+/// the pane still comes back in its own directory.
+fn agent(value: &Value) -> Option<Saved> {
+    let agent = agent::Agent::from_key(value.get("agent")?.as_str()?)?;
+    let id = value
+        .get("session")
+        .and_then(Value::as_str)
+        .and_then(agent::session_id)
+        .map(str::to_string);
+    Some(Saved { agent, id })
+}
+
+fn node(value: &Value, leaves: &mut Leaves, budget: &mut usize) -> Result<Shape, String> {
     if !value.is_object() {
         return Err("has a pane that is not an object".to_string());
     }
@@ -74,7 +98,10 @@ fn node(
         *budget = budget
             .checked_sub(1)
             .ok_or_else(|| format!("has more than {MAX_PANES} panes"))?;
-        dirs.push(value.get("cwd").and_then(Value::as_str).map(PathBuf::from));
+        leaves
+            .dirs
+            .push(value.get("cwd").and_then(Value::as_str).map(PathBuf::from));
+        leaves.agents.push(agent(value));
         return Ok(Shape::Leaf);
     };
     let children = children
@@ -97,7 +124,7 @@ fn node(
         .unwrap_or_default();
     let children = children
         .iter()
-        .map(|child| node(child, dirs, budget))
+        .map(|child| node(child, leaves, budget))
         .collect::<Result<_, _>>()?;
     Ok(Shape::Branch {
         orientation,
@@ -157,16 +184,23 @@ fn name(value: Option<&Value>) -> Option<String> {
     sound.then(|| name.to_string())
 }
 
+#[derive(Default)]
+struct Leaves {
+    dirs: Vec<Option<PathBuf>>,
+    agents: Vec<Option<Saved>>,
+}
+
 fn tab(value: &Value, budget: &mut usize) -> Result<Tab, String> {
     let tree = value.get("tree").ok_or("has a tab with no tree")?;
-    let mut dirs = Vec::new();
-    let shape = node(tree, &mut dirs, budget)?;
+    let mut leaves = Leaves::default();
+    let shape = node(tree, &mut leaves, budget)?;
     let (tree, _) = Tree::from_shape(&shape).ok_or("has a tab whose tree cannot be rebuilt")?;
     Ok(Tab {
         name: name(value.get("name")),
         shape: tree.to_shape(),
-        focus: index(value.get("focus"), dirs.len()),
-        dirs,
+        focus: index(value.get("focus"), leaves.dirs.len()),
+        dirs: leaves.dirs,
+        agents: leaves.agents,
     })
 }
 
@@ -176,14 +210,16 @@ impl Session {
             .tabs
             .iter()
             .map(|tab| {
-                let mut dirs = tab
-                    .dirs
-                    .iter()
-                    .map(|dir| dir.as_deref().and_then(Path::to_str).map(str::to_string));
+                let mut leaves = tab.dirs.iter().enumerate().map(|(at, dir)| {
+                    leaf_json(
+                        dir.as_deref().and_then(Path::to_str).map(str::to_string),
+                        tab.agents.get(at).and_then(Option::as_ref),
+                    )
+                });
                 json!({
                     "name": tab.name,
                     "focus": tab.focus,
-                    "tree": node_json(&tab.shape, &mut dirs),
+                    "tree": node_json(&tab.shape, &mut leaves),
                 })
             })
             .collect();
@@ -319,6 +355,7 @@ mod tests {
                 name: None,
                 shape: tree.to_shape(),
                 dirs: vec![dir(r"C:\a"), dir(r"C:\b"), dir(r"C:\c")],
+                agents: vec![None, None, None],
                 focus: 1,
             }],
             active: 0,
@@ -376,6 +413,7 @@ mod tests {
                         &[0.25, 0.75],
                     ),
                     dirs: vec![dir(r"D:\work"), None, dir(r"E:\logs")],
+                    agents: vec![None, None, None],
                     focus: 2,
                 },
             ],
@@ -568,6 +606,159 @@ mod tests {
         ] {
             assert_eq!(read(none), [None], "{none}");
         }
+    }
+
+    const ID: &str = "91d8dce8-4bf0-4390-b4f1-c6dac4301076";
+
+    fn with_leaf(leaf: &str) -> String {
+        format!(r#"{{"version":1,"tabs":[{{"tree":{{{leaf}}}}}]}}"#)
+    }
+
+    fn read_leaf(leaf: &str) -> (Vec<Option<PathBuf>>, Vec<Option<Saved>>) {
+        let tab = parsed(&with_leaf(leaf)).unwrap().tabs.remove(0);
+        (tab.dirs, tab.agents)
+    }
+
+    fn running(agent: agent::Agent, id: Option<&str>) -> Vec<Option<Saved>> {
+        vec![Some(Saved {
+            agent,
+            id: id.map(str::to_string),
+        })]
+    }
+
+    #[test]
+    fn an_agent_and_its_session_come_back_from_the_file_with_the_pane() {
+        let tab = Tab {
+            name: None,
+            shape: branch(Horizontal, vec![Shape::Leaf, Shape::Leaf], &[0.5, 0.5]),
+            dirs: vec![dir(r"C:\a"), dir(r"C:\b")],
+            agents: vec![
+                Some(Saved {
+                    agent: agent::Agent::Claude,
+                    id: Some(ID.to_string()),
+                }),
+                Some(Saved {
+                    agent: agent::Agent::Codex,
+                    id: None,
+                }),
+            ],
+            focus: 0,
+        };
+        let session = Session {
+            tabs: vec![tab],
+            active: 0,
+        };
+        let text = session.to_json();
+        assert!(text.contains(ID), "the id was not written: {text}");
+        assert_eq!(parsed(&text), Ok(session.clone()));
+        assert_eq!(
+            parsed(&text).unwrap().to_json(),
+            text,
+            "a second save drifted"
+        );
+    }
+
+    #[test]
+    fn a_pane_with_no_agent_writes_no_agent_field_at_all() {
+        let text = three_tabs().to_json();
+        assert!(!text.contains("agent"), "{text}");
+        assert!(!text.contains("session\""), "{text}");
+    }
+
+    #[test]
+    fn an_agent_field_that_is_damaged_costs_the_agent_and_not_the_pane() {
+        assert_eq!(
+            read_leaf(&format!(
+                r#""cwd":"C:\\a","agent":"claude","session":"{ID}""#
+            )),
+            (vec![dir(r"C:\a")], running(agent::Agent::Claude, Some(ID)))
+        );
+        for session in [
+            "\"\"",
+            "null",
+            "7",
+            "\"--last\"",
+            "\"x; shutdown /s\"",
+            "\"91D8DCE8-4BF0-4390-B4F1-C6DAC4301076\"",
+            &format!("\"{ID} \""),
+            &format!("[\"{ID}\"]"),
+        ] {
+            let leaf = format!(r#""cwd":"C:\\a","agent":"claude","session":{session}"#);
+            assert_eq!(
+                read_leaf(&leaf),
+                (vec![dir(r"C:\a")], running(agent::Agent::Claude, None)),
+                "{session}"
+            );
+        }
+        for name in [
+            "\"\"",
+            "null",
+            "7",
+            "\"Claude\"",
+            "\"gemini\"",
+            "\"claude.exe\"",
+            "\" claude\"",
+            "[\"claude\"]",
+            "{\"name\":\"claude\"}",
+        ] {
+            let leaf = format!(r#""cwd":"C:\\a","agent":{name},"session":"{ID}""#);
+            assert_eq!(read_leaf(&leaf), (vec![dir(r"C:\a")], vec![None]), "{name}");
+        }
+        assert_eq!(
+            read_leaf(&format!(r#""agent":"claude","session":"{ID}""#)),
+            (vec![None], running(agent::Agent::Claude, Some(ID))),
+            "an agent with no directory"
+        );
+        assert_eq!(
+            read_leaf(r#""cwd":"C:\\a","session":"not-a-uuid""#),
+            (vec![dir(r"C:\a")], vec![None]),
+            "a session with no agent names nothing to resume"
+        );
+    }
+
+    #[test]
+    fn an_id_a_file_got_wrong_is_never_written_back() {
+        let tab = Tab {
+            agents: vec![Some(Saved {
+                agent: agent::Agent::Claude,
+                id: Some("x; shutdown /s".to_string()),
+            })],
+            ..lone(r"C:\a")
+        };
+        let text = Session {
+            tabs: vec![tab],
+            active: 0,
+        }
+        .to_json();
+        assert!(!text.contains("shutdown"), "{text}");
+        assert!(text.contains("\"agent\": \"claude\""), "{text}");
+    }
+
+    #[test]
+    fn every_leaf_keeps_the_agent_of_its_own_pane() {
+        let tree = r#"{"axis":"row","children":[
+            {"cwd":"C:\\a","agent":"claude","session":"91d8dce8-4bf0-4390-b4f1-c6dac4301076"},
+            {"axis":"column","children":[
+                {"cwd":"C:\\b"},
+                {"cwd":"C:\\c","agent":"agy"}
+            ]}
+        ]}"#;
+        let tab = parsed(&with_tree(tree)).unwrap().tabs.remove(0);
+        assert_eq!(tab.dirs, [dir(r"C:\a"), dir(r"C:\b"), dir(r"C:\c")]);
+        assert_eq!(
+            tab.agents,
+            [
+                Some(Saved {
+                    agent: agent::Agent::Claude,
+                    id: Some(ID.to_string())
+                }),
+                None,
+                Some(Saved {
+                    agent: agent::Agent::Agy,
+                    id: None
+                }),
+            ]
+        );
     }
 
     #[test]

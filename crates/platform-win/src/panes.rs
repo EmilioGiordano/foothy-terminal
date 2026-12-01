@@ -9,6 +9,7 @@ use portable_pty::CommandBuilder;
 use vt_core::pty::Pty;
 use vt_core::{CursorShape, TermEvent, TermSize, Terminal};
 
+use crate::agent;
 use crate::session;
 
 /// ConPTY leaves bytes in flight past the child's exit, so reading has to go on
@@ -34,6 +35,7 @@ pub struct Pane {
     pub number: usize,
     pub title: String,
     pub cwd: Option<PathBuf>,
+    pub agent: agent::State,
 }
 
 impl Pane {
@@ -93,6 +95,8 @@ fn split_dir(
 pub struct Plan {
     tree: Tree,
     dirs: Vec<(PaneId, Option<PathBuf>)>,
+    /// One per entry of `dirs`, in the same order.
+    agents: Vec<Option<agent::Saved>>,
     focus: PaneId,
 }
 
@@ -111,7 +115,17 @@ pub fn plan(
         .zip(&tab.dirs)
         .map(|(id, saved)| (*id, split_dir(saved.as_deref(), fallback, &is_dir)))
         .collect();
-    Some(Plan { tree, dirs, focus })
+    let agents = panes
+        .iter()
+        .enumerate()
+        .map(|(at, _)| tab.agents.get(at).cloned().flatten())
+        .collect();
+    Some(Plan {
+        tree,
+        dirs,
+        agents,
+        focus,
+    })
 }
 
 /// Every pane, the tree that arranges them, and which one has the keyboard.
@@ -127,6 +141,9 @@ pub struct Panes {
     prompt: Option<String>,
     cwd: Option<PathBuf>,
     host: Option<String>,
+    /// A restored tab types nothing until it is on screen: one agent CLI
+    /// loading a conversation per tab the user looks at, not 128 at once.
+    held: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +166,7 @@ impl Panes {
             prompt: None,
             cwd: None,
             host: None,
+            held: false,
         }
     }
 
@@ -258,6 +276,7 @@ impl Panes {
                 number: self.next_number,
                 title: String::new(),
                 cwd: dir,
+                agent: agent::State::default(),
             },
         );
         self.next_number += 1;
@@ -271,6 +290,10 @@ impl Panes {
             dirs: order
                 .iter()
                 .map(|id| self.panes.get(id).and_then(|pane| pane.cwd.clone()))
+                .collect(),
+            agents: order
+                .iter()
+                .map(|id| self.panes.get(id).and_then(|pane| pane.agent.saved()))
                 .collect(),
             focus: order.iter().position(|id| *id == self.focus).unwrap_or(0),
         }
@@ -301,13 +324,25 @@ impl Panes {
         let rects = plan.tree.layout(area);
         out.tree = plan.tree;
         out.focus = plan.focus;
-        for (id, dir) in plan.dirs {
+        out.held = true;
+        for (at, (id, dir)) in plan.dirs.into_iter().enumerate() {
             let rect = rects.get(&id).copied().unwrap_or(area);
             let (_, inside) = out.chrome(rect, show_header);
             let cmd = cmd(&out);
             out.spawn(id, grid(inside.w, inside.h), waker.clone(), cmd, dir);
+            if let Some(saved) = plan.agents.get(at).and_then(Option::as_ref)
+                && let Some(pane) = out.panes.get_mut(&id)
+            {
+                pane.agent = agent::State::restored(saved.clone());
+            }
         }
         out
+    }
+
+    /// The tab is on screen now, so whatever it was restored for may be typed.
+    pub fn shown(&mut self) {
+        self.held = false;
+        self.resume_due();
     }
 
     pub fn split_open(
@@ -358,12 +393,30 @@ impl Panes {
                         pane.title = t;
                     }
                 }
+                pane.agent.observe(&pane.term, pty.process_id());
             }
             if (read.eof || exited) && pane.ending.is_none() {
                 pane.ending = Some(now + TAIL_GRACE);
             }
         }
+        self.resume_due();
         out
+    }
+
+    /// A line written before the shell's first prompt arrives mangled, so the
+    /// mark is what releases it: no timer, no retry.
+    fn resume_due(&mut self) {
+        if self.held {
+            return;
+        }
+        for pane in self.panes.values_mut() {
+            let Some(pty) = pane.pty.as_mut() else {
+                continue;
+            };
+            if let Some(line) = pane.agent.due(&pane.term) {
+                let _ = pty.write(&line.bytes());
+            }
+        }
     }
 
     /// The tail is collected over the following turns, never by sleeping here:
@@ -639,12 +692,19 @@ pub(crate) mod fake {
             number,
             title: String::new(),
             cwd: None,
+            agent: agent::State::default(),
         }
     }
 
     pub fn report(dir: &Path) -> Vec<u8> {
         let path = dir.display().to_string().replace('\\', "/");
         format!("\x1b]7;file:///{path}\x1b\\").into_bytes()
+    }
+
+    /// A tab restored and not yet on screen. `restore_with` is what does this
+    /// in the app, and it is what holds back the line each pane will type.
+    pub fn held(p: &mut Panes) {
+        p.held = true;
     }
 
     pub fn wired(number: usize) -> (Pane, Wire) {
@@ -1324,6 +1384,7 @@ mod tests {
             name: None,
             shape,
             dirs: dirs.iter().map(|d| d.map(PathBuf::from)).collect(),
+            agents: vec![None; dirs.len()],
             focus,
         }
     }
@@ -1425,6 +1486,147 @@ mod tests {
         assert_eq!(made.focus, made.tree.panes()[0]);
     }
 
+    const ID: &str = "91d8dce8-4bf0-4390-b4f1-c6dac4301076";
+
+    fn running(agent: agent::Agent, id: Option<&str>) -> Option<agent::Saved> {
+        Some(agent::Saved {
+            agent,
+            id: id.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn a_plan_keeps_each_panes_agent_with_its_pane() {
+        let mut tab = saved(row(3, &[]), &[None, None, None], 0);
+        tab.agents = vec![
+            None,
+            running(agent::Agent::Claude, Some(ID)),
+            running(agent::Agent::Agy, None),
+        ];
+        let made = plan(&tab, None, |_| true).expect("a plan");
+        let ids = made.tree.panes();
+        assert_eq!(made.dirs.len(), 3);
+        assert_eq!(made.agents, tab.agents, "in leaf order, like the directories");
+
+        tab.agents.clear();
+        let bare = plan(&tab, None, |_| true).expect("a plan");
+        assert_eq!(
+            bare.agents,
+            vec![None, None, None],
+            "a file that says nothing about agents still restores every pane"
+        );
+        assert_eq!(bare.tree.panes(), ids);
+    }
+
+    #[test]
+    fn a_restored_pane_asks_for_its_agent_back() {
+        let mut tab = saved(row(2, &[0.5, 0.5]), &[None, None], 0);
+        tab.agents = vec![running(agent::Agent::Claude, Some(ID)), None];
+        let made = plan(&tab, None, |_| true).expect("a plan");
+        let template = Panes::new(19, 10);
+        let p = template.restore_with(made, None, AREA, cells, None, |_| {
+            cmd(&["/D", "/C", "rem"])
+        });
+        let ids = p.tree.panes();
+
+        assert_eq!(
+            p.panes[&ids[0]].agent.saved(),
+            running(agent::Agent::Claude, Some(ID))
+        );
+        assert_eq!(p.panes[&ids[1]].agent.saved(), None);
+        assert_eq!(
+            p.snapshot(None).agents,
+            [running(agent::Agent::Claude, Some(ID)), None],
+            "the next save must not lose a session that has not come back yet"
+        );
+    }
+
+    #[test]
+    fn a_restored_pane_types_its_line_at_the_first_prompt_and_only_when_it_is_on_screen() {
+        let mut p = split_panes(Orientation::Horizontal);
+        let (mut first, wire) = wired(1);
+        let (mut second, other) = wired(2);
+        first.agent = agent::State::restored(agent::Saved {
+            agent: agent::Agent::Claude,
+            id: Some(ID.to_string()),
+        });
+        second.agent = agent::State::restored(agent::Saved {
+            agent: agent::Agent::Codex,
+            id: None,
+        });
+        p.panes.insert(0, first);
+        p.panes.insert(1, second);
+        p.held = true;
+
+        wire.say(b"starting\r\n");
+        other.say(b"starting\r\n");
+        p.pump(Instant::now());
+        assert_eq!(wire.written.taken(), b"", "no prompt has been printed yet");
+
+        wire.say(b"PS C:\\> \x1b]133;A\x1b\\");
+        other.say(b"PS C:\\> \x1b]133;A\x1b\\");
+        p.pump(Instant::now());
+        assert_eq!(wire.written.taken(), b"", "the tab is not on screen");
+        assert_eq!(other.written.taken(), b"");
+
+        p.shown();
+        assert_eq!(
+            wire.written.taken(),
+            format!("claude --resume {ID}\r").as_bytes(),
+            "an id we read runs itself"
+        );
+        assert_eq!(
+            other.written.taken(),
+            b"codex resume --last",
+            "a guess is left on the prompt for a human"
+        );
+
+        wire.say(b"\x1b]133;A\x1b\\");
+        p.pump(Instant::now());
+        assert_eq!(wire.written.taken(), b"", "a line is typed once and once only");
+    }
+
+    #[test]
+    fn a_pane_on_screen_types_its_line_as_soon_as_the_prompt_arrives() {
+        let mut p = Panes::new(19, 10);
+        let (mut pane, wire) = wired(1);
+        pane.agent = agent::State::restored(agent::Saved {
+            agent: agent::Agent::Agy,
+            id: None,
+        });
+        p.panes.insert(0, pane);
+
+        wire.say(b"PS C:\\> \x1b]133;A\x1b\\");
+        p.pump(Instant::now());
+        assert_eq!(wire.written.taken(), b"agy --continue");
+    }
+
+    #[test]
+    fn what_a_panes_shell_reports_running_is_what_the_snapshot_carries() {
+        let mut p = split_panes(Orientation::Horizontal);
+        let (first, wire) = wired(1);
+        let (second, other) = wired(2);
+        p.panes.insert(0, first);
+        p.panes.insert(1, second);
+
+        wire.say(b"\x1b]133;C;cmd=claude\x1b\\");
+        other.say(b"\x1b]133;C;cmd=cargo test\x1b\\");
+        p.pump(Instant::now());
+        assert_eq!(
+            p.snapshot(None).agents,
+            [running(agent::Agent::Claude, None), None],
+            "cargo is not an agent"
+        );
+
+        wire.say(b"\x1b]133;D;0\x1b\\");
+        p.pump(Instant::now());
+        assert_eq!(
+            p.snapshot(None).agents,
+            [None, None],
+            "an agent that exited must not be resumed on the next launch"
+        );
+    }
+
     #[test]
     fn a_tab_whose_directories_do_not_match_its_panes_is_not_rebuilt() {
         let mut tab = saved(row(2, &[0.5, 0.5]), &[None, None], 0);
@@ -1455,6 +1657,7 @@ mod tests {
             name: None,
             shape: row(2, &[0.25, 0.75]),
             dirs: vec![Some(kept.clone()), Some(gone)],
+            agents: vec![None, None],
             focus: 1,
         };
         let mut template = Panes::new(19, 10);
