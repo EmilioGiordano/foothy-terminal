@@ -1272,6 +1272,16 @@ impl App {
         }
     }
 
+    /// Only while a question is open: a command that ends answers it, and the
+    /// end of a command is not an event of its own.
+    fn confirm_wake(&self) -> Option<Instant> {
+        self.confirm.pending()?;
+        let due = self
+            .checked_running
+            .map_or_else(Instant::now, |at| at + RUNNING_CHECK_FLOOR);
+        Some(due)
+    }
+
     fn confirm_box(&self, question: &modal::Question) -> Option<overlay::ConfirmBox> {
         overlay::confirm_box(self.window_px(), self.renderer.cell_size(), question)
     }
@@ -2618,7 +2628,10 @@ impl ApplicationHandler for App {
 
         self.recheck_confirm(event_loop);
 
-        let tip = self.arm_tooltip();
+        let wake = match self.confirm_wake() {
+            Some(due) => Some(soonest(due, self.arm_tooltip())),
+            None => self.arm_tooltip(),
+        };
 
         // A pane in its grace period needs one more visit even if the child has
         // gone quiet, or it would never be reaped.
@@ -2648,7 +2661,7 @@ impl ApplicationHandler for App {
         // With no blink nothing is scheduled: the loop sleeps until the next real
         // event, which is what keeps idle CPU at zero.
         let Some(period) = self.blink.filter(|_| self.focused) else {
-            event_loop.set_control_flow(match tip {
+            event_loop.set_control_flow(match wake {
                 Some(at) => ControlFlow::WaitUntil(at),
                 None => ControlFlow::Wait,
             });
@@ -2663,12 +2676,12 @@ impl ApplicationHandler for App {
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(soonest(
                 Instant::now() + period,
-                tip,
+                wake,
             )));
         } else {
             event_loop.set_control_flow(ControlFlow::WaitUntil(soonest(
                 self.blink_since + period,
-                tip,
+                wake,
             )));
         }
     }
