@@ -2,6 +2,13 @@ use crate::Rect;
 
 pub type TabId = u64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    NoSuchTab,
+    LastTab,
+    Done,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Strip {
     order: Vec<TabId>,
@@ -47,19 +54,20 @@ impl Strip {
         id
     }
 
-    /// Returns false for the last tab: a strip always has one.
-    pub fn close(&mut self, id: TabId) -> bool {
-        if self.order.len() <= 1 {
-            return false;
-        }
+    /// A missing tab is answered before the count: the caller closes the
+    /// window on `LastTab`, and a stale id must never reach that.
+    pub fn close(&mut self, id: TabId) -> Closed {
         let Some(index) = self.index_of(id) else {
-            return false;
+            return Closed::NoSuchTab;
         };
+        if self.order.len() <= 1 {
+            return Closed::LastTab;
+        }
         self.order.remove(index);
         if self.active == id {
             self.active = self.order[index.min(self.order.len() - 1)];
         }
-        true
+        Closed::Done
     }
 
     pub fn activate(&mut self, id: TabId) -> bool {
@@ -552,8 +560,8 @@ mod tests {
         let mut s = Strip::new();
         let a = s.add();
         let b = s.add();
-        assert!(s.close(b));
-        assert!(s.close(a));
+        assert_eq!(s.close(b), Closed::Done);
+        assert_eq!(s.close(a), Closed::Done);
         let c = s.add();
         assert!(![0, a, b].contains(&c), "{c} was already used");
         assert_eq!(s.tabs(), [0, c]);
@@ -563,7 +571,7 @@ mod tests {
     fn closing_the_active_tab_activates_the_one_after_it() {
         let mut s = strip_of(4);
         assert!(s.activate(1));
-        assert!(s.close(1));
+        assert_eq!(s.close(1), Closed::Done);
         assert_eq!(s.tabs(), [0, 2, 3]);
         assert_eq!(s.active(), 2);
     }
@@ -572,7 +580,7 @@ mod tests {
     fn closing_the_active_tab_at_the_end_activates_the_one_before_it() {
         let mut s = strip_of(3);
         assert_eq!(s.active(), 2);
-        assert!(s.close(2));
+        assert_eq!(s.close(2), Closed::Done);
         assert_eq!(s.tabs(), [0, 1]);
         assert_eq!(s.active(), 1);
     }
@@ -581,9 +589,9 @@ mod tests {
     fn closing_an_inactive_tab_leaves_the_active_one_alone() {
         let mut s = strip_of(4);
         assert_eq!(s.active(), 3);
-        assert!(s.close(0));
+        assert_eq!(s.close(0), Closed::Done);
         assert_eq!(s.active(), 3);
-        assert!(s.close(2));
+        assert_eq!(s.close(2), Closed::Done);
         assert_eq!(s.active(), 3);
         assert_eq!(s.tabs(), [1, 3]);
     }
@@ -591,13 +599,25 @@ mod tests {
     #[test]
     fn the_last_tab_and_an_unknown_tab_cannot_be_closed() {
         let mut s = Strip::new();
-        assert!(!s.close(0));
+        assert_eq!(s.close(0), Closed::LastTab);
         assert_eq!(s.tabs(), [0]);
         assert_eq!(s.active(), 0);
 
         let mut s = strip_of(2);
-        assert!(!s.close(99));
+        assert_eq!(s.close(99), Closed::NoSuchTab);
         assert_eq!(s.tabs(), [0, 1]);
+    }
+
+    #[test]
+    fn an_unknown_tab_is_not_the_last_tab_even_when_one_is_left() {
+        let mut s = strip_of(3);
+        assert_eq!(s.close(1), Closed::Done);
+        assert_eq!(s.close(2), Closed::Done);
+        assert_eq!(s.tabs(), [0]);
+        assert_eq!(s.close(1), Closed::NoSuchTab, "it was closed already");
+        assert_eq!(s.close(99), Closed::NoSuchTab, "it never existed");
+        assert_eq!(s.close(0), Closed::LastTab);
+        assert_eq!(s.tabs(), [0]);
     }
 
     #[test]
@@ -640,7 +660,7 @@ mod tests {
     #[test]
     fn go_to_takes_a_position_not_an_id() {
         let mut s = strip_of(4);
-        assert!(s.close(1));
+        assert_eq!(s.close(1), Closed::Done);
         assert_eq!(s.tabs(), [0, 2, 3]);
         assert!(s.go_to(1));
         assert_eq!(s.active(), 2);

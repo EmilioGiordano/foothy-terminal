@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use input::paste::{self, Risk};
 use input::{Key, Mods};
-use layout::tabs::{Geometry, Hit, Metrics, Sidebar, TabId};
+use layout::tabs::{Closed, Geometry, Hit, Metrics, Sidebar, TabId};
 use layout::{Direction, Divider, DividerId, DropZone, Orientation, PaneId, Rect};
 use panes::{DIVIDER_HIT, Panes};
 use render::{CursorLook, Renderer};
@@ -1321,12 +1321,14 @@ impl App {
         if self.tabs.index_of(id).is_none() {
             return;
         }
-        if !self.tabs.close(&mut self.panes, id) {
-            event_loop.exit();
-            return;
+        match self.tabs.close(&mut self.panes, id) {
+            Closed::NoSuchTab => {}
+            Closed::LastTab => event_loop.exit(),
+            Closed::Done => {
+                self.tab_changed();
+                self.save_session();
+            }
         }
-        self.tab_changed();
-        self.save_session();
     }
 
     fn relayout(&mut self) {
