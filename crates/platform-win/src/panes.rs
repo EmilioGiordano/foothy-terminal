@@ -30,8 +30,6 @@ pub struct Pane {
     pub pty: Option<Pty>,
     /// Set once the child exits: the pane keeps draining until this passes.
     pub ending: Option<std::time::Instant>,
-    /// When the shell last said a command started. The clock lives here because
-    /// `vt-core` records marks, not time.
     pub started: Option<Instant>,
     /// Order of opening, shown in the header so panes stay distinguishable.
     pub number: usize,
@@ -142,7 +140,6 @@ pub struct Panes {
     host: Option<String>,
 }
 
-/// A live shell, with what it last said it was running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shell {
     pub pid: u32,
@@ -380,9 +377,6 @@ impl Panes {
                         pane.title = t;
                     }
                 }
-                // Only the marks the shell just printed can move the state, so
-                // this is the one place it has to be looked at: a per-frame
-                // poll would be work the loop does for nothing.
                 pane.started = command_start(
                     pane.started,
                     pane.term.command_state() == CommandState::Running,
