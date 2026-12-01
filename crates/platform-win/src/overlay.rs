@@ -393,16 +393,23 @@ pub fn confirm_box(win: (usize, usize), cell: (usize, usize), q: &Question) -> O
 
     Some(ConfirmBox {
         panel: (x, y, box_w, box_h),
-        dot: (text_x, top + (ch - dot_side) / 2, dot_side, dot_side),
+        dot: (
+            text_x,
+            top + ch.saturating_sub(dot_side) / 2,
+            dot_side,
+            dot_side,
+        ),
         title_x: text_x + 2 * cw,
         title_y: top,
         text_x,
         inner_w,
         body_y,
         rows,
+        // A floored side is wider than a short cell: the dot and the box are
+        // never centred by subtracting more than there is.
         check: (
             text_x,
-            check_y + (ch - check_side) / 2,
+            check_y + ch.saturating_sub(check_side) / 2,
             check_side,
             check_side,
         ),
@@ -853,6 +860,31 @@ mod tests {
             None,
             "the row below the box"
         );
+    }
+
+    #[test]
+    fn a_cell_shorter_than_the_checkbox_lays_out_instead_of_underflowing() {
+        for target in [modal::Target::Tab(1), modal::Target::Window] {
+            let q = question(target);
+            for ch in 1..8 {
+                let l = confirm_box((1200, 800), (9, ch), &q).expect("a panel");
+                let (px, py, pw, ph) = l.panel;
+                assert!(px + pw <= 1200 && py + ph <= 800, "cell height {ch}");
+                for (what, r) in [
+                    ("dot", l.dot),
+                    ("check", l.check),
+                    ("suppress", l.suppress),
+                    ("cancel", l.cancel),
+                    ("close", l.close),
+                ] {
+                    assert!(r.1 >= py, "{what} above the panel: cell height {ch}");
+                    assert!(
+                        r.1 + r.3 <= py + ph,
+                        "{what} below the panel: cell height {ch}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
