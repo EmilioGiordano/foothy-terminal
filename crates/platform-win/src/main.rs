@@ -328,8 +328,6 @@ fn only_tab(target: modal::Target) -> Option<TabId> {
     }
 }
 
-/// Keys the confirmation answers to. Everything else is dropped: while it is
-/// open nothing reaches the panes.
 fn confirm_key(key: &WKey, mods: Mods) -> Option<modal::Key> {
     Some(match key {
         WKey::Named(NamedKey::Escape) => modal::Key::Esc,
@@ -535,7 +533,6 @@ struct App {
     files: config::Partial,
     pins: config_file::Pins,
     confirm: modal::Confirm,
-    /// When the process table was last walked for the open question.
     checked_running: Option<Instant>,
     current_theme: Option<String>,
     state: config_file::State,
@@ -1218,8 +1215,6 @@ impl App {
         modal::Question::new(target, &tab, found.len(), running)
     }
 
-    /// `Proceed` when there was nothing to ask about, or the window was told
-    /// not to ask again.
     fn ask(&mut self, target: modal::Target) -> modal::Ask {
         let Some(question) = self.question(target) else {
             return modal::Ask::Proceed;
@@ -1296,8 +1291,6 @@ impl App {
         self.confirm_panel()?.hit(self.mouse.0, self.mouse.1)
     }
 
-    /// While a question is open nothing reaches the panes, the palette or the
-    /// sidebar. Returns true when the event was the question's.
     fn confirm_event(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) -> bool {
         // With no panel drawn there is nothing to click: swallowing the mouse
         // would leave a dimmed window with a dead pointer.
