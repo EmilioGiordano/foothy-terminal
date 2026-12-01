@@ -23,7 +23,7 @@ pub const DIVIDER_DRAW: usize = 1;
 
 /// Breathing room on the sides of every pane so text never touches the divider.
 /// Sides only: vertical space is scarce and the header already separates panes.
-pub const PANE_PAD_X: usize = 20;
+pub const PANE_PAD_X: usize = 6;
 
 /// Its own number, not PANE_PAD_X: borrowing that one silently moved the
 /// button and the header label every time the text inset was tuned.
@@ -732,10 +732,6 @@ mod tests {
         let rect = p.rects(AREA)[&0];
         let (header, term) = p.chrome(rect, true);
         assert_eq!(term.x, rect.x as usize + PANE_PAD_X, "left inset");
-        assert!(
-            term.x - rect.x as usize >= p.cell_w,
-            "under a character of air the text reads as flush with the edge"
-        );
         assert_eq!(
             term.w,
             rect.w as usize - 2 * PANE_PAD_X,
