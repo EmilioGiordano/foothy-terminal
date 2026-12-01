@@ -43,6 +43,24 @@ mod tests {
     use std::io::Write;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+    };
+
+    fn children_of(parent: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        scan(&[parent], |entry| out.push(entry.th32ProcessID));
+        out
+    }
+
+    fn kill(pid: u32) {
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        assert!(!handle.is_null(), "no handle on {pid}");
+        unsafe {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
 
     fn sleeper() -> std::process::Child {
         Command::new("ping.exe")
@@ -89,9 +107,7 @@ mod tests {
             .expect("spawn cmd.exe");
         let pid = shell.id();
         let mut stdin = shell.stdin.take().expect("a pipe to cmd.exe");
-        // One ping a second: the child must outlive a stall long enough for the
-        // busy half to be missed, and the shell is killed only once it is gone.
-        writeln!(stdin, "ping.exe -n 6 127.0.0.1").expect("write to cmd.exe");
+        writeln!(stdin, "ping.exe -n 60 127.0.0.1").expect("write to cmd.exe");
 
         let wait_until = |busy: bool| {
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -105,6 +121,13 @@ mod tests {
             }
         };
         wait_until(true);
+        let kids = children_of(pid);
+        assert!(!kids.is_empty(), "the grandchild must be in the snapshot");
+        // The shell outlives its own child here on purpose: kill() is
+        // TerminateProcess, which never takes a tree with it.
+        for kid in kids {
+            kill(kid);
+        }
         wait_until(false);
 
         let _ = shell.kill();
