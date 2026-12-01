@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use layout::{Direction, Divider, DividerId, DropZone, PaneId, Rect, Tree};
 use portable_pty::CommandBuilder;
 use vt_core::pty::Pty;
-use vt_core::{CursorShape, TermEvent, TermSize, Terminal};
+use vt_core::{CommandState, CursorShape, TermEvent, TermSize, Terminal};
 
 use crate::session;
 
@@ -30,6 +30,9 @@ pub struct Pane {
     pub pty: Option<Pty>,
     /// Set once the child exits: the pane keeps draining until this passes.
     pub ending: Option<std::time::Instant>,
+    /// When the shell last said a command started. The clock lives here because
+    /// `vt-core` records marks, not time.
+    pub started: Option<Instant>,
     /// Order of opening, shown in the header so panes stay distinguishable.
     pub number: usize,
     pub title: String,
@@ -90,6 +93,16 @@ fn split_dir(
         .map(Path::to_path_buf)
 }
 
+/// Keeps the first `now` a run was seen at: restamping while it is still
+/// running would reset the clock on every line it prints.
+fn command_start(previous: Option<Instant>, running: bool, now: Instant) -> Option<Instant> {
+    match (running, previous) {
+        (false, _) => None,
+        (true, Some(at)) => Some(at),
+        (true, None) => Some(now),
+    }
+}
+
 pub struct Plan {
     tree: Tree,
     dirs: Vec<(PaneId, Option<PathBuf>)>,
@@ -127,6 +140,14 @@ pub struct Panes {
     prompt: Option<String>,
     cwd: Option<PathBuf>,
     host: Option<String>,
+}
+
+/// A live shell, with what it last said it was running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shell {
+    pub pid: u32,
+    pub command: Option<String>,
+    pub started: Option<Instant>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +276,7 @@ impl Panes {
                 term,
                 pty,
                 ending: None,
+                started: None,
                 number: self.next_number,
                 title: String::new(),
                 cwd: dir,
@@ -358,6 +380,14 @@ impl Panes {
                         pane.title = t;
                     }
                 }
+                // Only the marks the shell just printed can move the state, so
+                // this is the one place it has to be looked at: a per-frame
+                // poll would be work the loop does for nothing.
+                pane.started = command_start(
+                    pane.started,
+                    pane.term.command_state() == CommandState::Running,
+                    now,
+                );
             }
             if (read.eof || exited) && pane.ending.is_none() {
                 pane.ending = Some(now + TAIL_GRACE);
@@ -398,12 +428,20 @@ impl Panes {
         self.panes.values().filter_map(|p| p.ending).min()
     }
 
-    pub fn shell_pids(&self) -> Vec<u32> {
+    pub fn shells(&self) -> Vec<Shell> {
         self.panes
             .values()
-            .filter_map(|p| p.pty.as_ref())
-            .filter(|pty| pty.child_exited().is_none())
-            .filter_map(Pty::process_id)
+            .filter_map(|pane| {
+                let pty = pane.pty.as_ref()?;
+                if pty.child_exited().is_some() {
+                    return None;
+                }
+                Some(Shell {
+                    pid: pty.process_id()?,
+                    command: pane.term.command_name().map(str::to_string),
+                    started: pane.started,
+                })
+            })
             .collect()
     }
 
@@ -636,6 +674,7 @@ pub(crate) mod fake {
             term: Terminal::with_cursor(TermSize::new(20, 5), CursorShape::Beam),
             pty: None,
             ending: None,
+            started: None,
             number,
             title: String::new(),
             cwd: None,
@@ -667,6 +706,10 @@ mod tests {
         let mut p = Panes::new(19, 10);
         p.tree.split(0, orientation);
         p
+    }
+
+    fn pids(shells: &[Shell]) -> Vec<u32> {
+        shells.iter().map(|s| s.pid).collect()
     }
 
     const AREA: Rect = Rect {
@@ -1196,7 +1239,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_pids_lists_live_shells_only() {
+    fn shells_lists_live_shells_only() {
         let mut p = split_panes(Orientation::Horizontal);
         p.tree.split(1, Orientation::Horizontal);
         p.open_with(0, TermSize::new(80, 10), None, cmd(&["/D", "/K"]));
@@ -1209,7 +1252,7 @@ mod tests {
         pump_until(&mut p, "the second shell to exit", |p| {
             p.panes[&1].pty.as_ref().unwrap().child_exited().is_some()
         });
-        assert_eq!(p.shell_pids(), vec![live]);
+        assert_eq!(pids(&p.shells()), vec![live]);
     }
 
     #[test]
@@ -1226,15 +1269,15 @@ mod tests {
         let pty = p.panes.get_mut(&1).unwrap().pty.as_mut().unwrap();
         pty.write(b"ping -n 60 127.0.0.1 > nul\r").unwrap();
         pump_until(&mut p, "the command to start", |_| {
-            !crate::process::children_of(&[busy]).is_empty()
+            !crate::process::busy_among(&[busy]).is_empty()
         });
 
         assert_eq!(
-            crate::process::children_of(&[idle]),
+            crate::process::busy_among(&[idle]),
             Vec::<u32>::new(),
             "an idle shell must not ask before closing"
         );
-        assert!(!crate::process::children_of(&p.shell_pids()).is_empty());
+        assert_eq!(crate::process::busy_among(&pids(&p.shells())), vec![busy]);
     }
 
     #[test]
@@ -1267,6 +1310,76 @@ mod tests {
 
         p.focus = 7;
         assert_eq!(p.command(), None, "no such pane");
+    }
+
+    #[test]
+    fn the_clock_starts_when_a_command_starts_and_stops_when_it_ends() {
+        let mut p = Panes::new(19, 10);
+        let (pane, wire) = wired(1);
+        p.panes.insert(0, pane);
+        let started = Instant::now();
+        let later = started + Duration::from_secs(30);
+        let last = later + Duration::from_secs(90);
+
+        wire.say(b"\x1b]133;A\x1b\\");
+        p.pump(started);
+        assert_eq!(p.panes[&0].started, None, "a prompt runs nothing");
+
+        wire.say(b"\x1b]133;C;cmd=cargo\x1b\\");
+        p.pump(started);
+        assert_eq!(p.panes[&0].started, Some(started));
+
+        wire.say(b"a line of output\r\n");
+        p.pump(later);
+        assert_eq!(
+            p.panes[&0].started,
+            Some(started),
+            "output must not restart the clock"
+        );
+
+        wire.say(b"\x1b]133;D;0\x1b\\");
+        p.pump(later);
+        assert_eq!(p.panes[&0].started, None);
+
+        wire.say(b"\x1b]133;C;cmd=npm\x1b\\");
+        p.pump(last);
+        assert_eq!(p.panes[&0].started, Some(last), "the next run is its own");
+    }
+
+    #[test]
+    fn a_shell_carries_what_its_own_pane_runs_and_since_when() {
+        let mut p = split_panes(Orientation::Horizontal);
+        p.open_with(0, TermSize::new(80, 10), None, cmd(&["/D", "/K"]));
+        p.open_with(1, TermSize::new(80, 10), None, cmd(&["/D", "/K"]));
+        pump_until(&mut p, "both prompts", |p| {
+            screen(p, 0).contains('>') && screen(p, 1).contains('>')
+        });
+        let now = Instant::now();
+        for (id, name) in [(0, "cargo"), (1, "npm")] {
+            let pane = p.panes.get_mut(&id).unwrap();
+            pane.term
+                .feed(format!("\x1b]133;C;cmd={name}\x1b\\").as_bytes());
+            pane.started = Some(now + Duration::from_secs(id));
+        }
+
+        let mut seen: Vec<(Option<String>, Option<Instant>)> = p
+            .shells()
+            .into_iter()
+            .map(|s| (s.command, s.started))
+            .collect();
+        seen.sort_by_key(|(_, at)| *at);
+        assert_eq!(
+            seen,
+            [
+                (Some("cargo".to_string()), Some(now)),
+                (Some("npm".to_string()), Some(now + Duration::from_secs(1))),
+            ]
+        );
+
+        for pane in p.panes.values_mut() {
+            pane.pty = None;
+        }
+        assert!(p.shells().is_empty(), "a pane with no shell has none");
     }
 
     #[test]
