@@ -23,7 +23,7 @@ pub const DIVIDER_DRAW: usize = 1;
 
 /// Breathing room on the sides of every pane so text never touches the divider.
 /// Sides only: vertical space is scarce and the header already separates panes.
-pub const PANE_PAD_X: usize = 12;
+pub const PANE_PAD_X: usize = 20;
 
 /// Its own number, not PANE_PAD_X: borrowing that one silently moved the
 /// button and the header label every time the text inset was tuned.
