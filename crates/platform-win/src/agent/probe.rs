@@ -61,6 +61,9 @@ pub(crate) mod fixture {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
 
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
     pub fn sleeper() -> Child {
         Command::new("ping.exe")
             .args(["-n", "60", "127.0.0.1"])
@@ -69,6 +72,49 @@ pub(crate) mod fixture {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn ping.exe")
+    }
+
+    /// This process -> cmd.exe -> ping.exe, the shape a pane has: the shell is the middle one,
+    /// so a lookup under this process's own pid reaches the shell and never the agent.
+    pub fn nested() -> (Child, u32) {
+        let mut shell = sleeper_under_cmd();
+        let since = std::time::Instant::now();
+        let mut agent = None;
+        while agent.is_none() && since.elapsed() < std::time::Duration::from_secs(10) {
+            agent = crate::process::children_of(&[shell.id()]).first().copied();
+            if agent.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        match agent {
+            Some(pid) => (shell, pid),
+            None => {
+                let _ = shell.kill();
+                let _ = shell.wait();
+                panic!("cmd.exe started no child of its own");
+            }
+        }
+    }
+
+    fn sleeper_under_cmd() -> Child {
+        Command::new("cmd.exe")
+            .args(["/c", "ping -n 60 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd.exe")
+    }
+
+    /// Killing cmd.exe leaves its child running on Windows, so the grandchild goes first.
+    pub fn end(shell: &mut Child, agent: u32) {
+        let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, agent) };
+        if !process.is_null() {
+            unsafe { TerminateProcess(process, 1) };
+            unsafe { CloseHandle(process) };
+        }
+        let _ = shell.kill();
+        let _ = shell.wait();
     }
 
     pub fn scratch(tag: &str) -> PathBuf {

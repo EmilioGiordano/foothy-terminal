@@ -1643,25 +1643,37 @@ mod tests {
     #[test]
     fn a_pane_saves_the_session_of_the_claude_running_under_its_own_shell() {
         let dir = agent::fixture::scratch("pane");
-        let mut child = agent::fixture::sleeper();
-        agent::fixture::registered(&dir, child.id(), ID);
+        let (mut shell, claude) = agent::fixture::nested();
+        agent::fixture::registered(&dir, claude, ID);
 
         let mut p = Panes::new(19, 10);
-        let (mut pane, wire) = wired_under(1, Some(std::process::id()));
+        let (mut pane, wire) = wired_under(1, Some(shell.id()));
         pane.agent.sessions_in(dir.clone());
         p.panes.insert(0, pane);
-
         wire.say(b"\x1b]133;C;cmd=claude\x1b\\");
         p.pump(Instant::now());
         let agents = p.snapshot(None).agents;
-        let _ = child.kill();
-        let _ = child.wait();
+
+        let mut window = Panes::new(19, 10);
+        let (mut under_itself, hers) = wired_under(2, Some(std::process::id()));
+        under_itself.agent.sessions_in(dir.clone());
+        window.panes.insert(0, under_itself);
+        hers.say(b"\x1b]133;C;cmd=claude\x1b\\");
+        window.pump(Instant::now());
+        let wrong_pid = window.snapshot(None).agents;
+
+        agent::fixture::end(&mut shell, claude);
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(
             agents,
             [running(agent::Agent::Claude, Some(ID))],
             "the pane's own shell pid is what the session is looked up under"
+        );
+        assert_eq!(
+            wrong_pid,
+            [running(agent::Agent::Claude, None)],
+            "a lookup under the window's pid reaches the shell, not the agent below it"
         );
     }
 
