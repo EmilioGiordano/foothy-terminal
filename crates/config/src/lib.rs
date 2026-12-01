@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 mod chip;
 mod chrome;
 mod ini;
+mod shell;
 mod theme;
 
 pub use chip::{
@@ -11,6 +12,7 @@ pub use chip::{
 };
 pub use chrome::{ChromeColors, ChromeOverrides, chrome_colors};
 pub use ini::{Problem, parse};
+pub use shell::{SHELL_FLOOR, SHELL_TOKENS, shell_inks};
 pub use theme::{bundled, bundled_names};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
