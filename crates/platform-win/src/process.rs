@@ -89,7 +89,9 @@ mod tests {
             .expect("spawn cmd.exe");
         let pid = shell.id();
         let mut stdin = shell.stdin.take().expect("a pipe to cmd.exe");
-        writeln!(stdin, "ping.exe -n 2 127.0.0.1").expect("write to cmd.exe");
+        // One ping a second: the child must outlive a stall long enough for the
+        // busy half to be missed, and the shell is killed only once it is gone.
+        writeln!(stdin, "ping.exe -n 6 127.0.0.1").expect("write to cmd.exe");
 
         let wait_until = |busy: bool| {
             let deadline = Instant::now() + Duration::from_secs(30);
