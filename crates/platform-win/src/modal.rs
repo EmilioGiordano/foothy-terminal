@@ -313,6 +313,11 @@ impl Confirm {
         self.settle(out)
     }
 
+    /// Taking the question away unanswered counts as a Cancel: nothing closes.
+    pub fn cancel(&mut self) {
+        self.settle(Outcome::Cancel);
+    }
+
     /// The running command was the only reason to ask.
     pub fn recheck(&mut self, still_running: bool) -> Outcome {
         let Some(q) = self.pending.as_ref() else {
@@ -614,6 +619,29 @@ mod tests {
 
         c.ask(tab(vec![named("cargo", 5)]));
         assert_eq!(c.click(Some(Hit::Close)), Outcome::Close(Target::Tab(7)));
+    }
+
+    #[test]
+    fn a_question_taken_away_unanswered_closes_nothing() {
+        let mut c = Confirm::default();
+        c.ask(tab(vec![named("cargo", 5)]));
+        c.cancel();
+        assert!(c.pending().is_none(), "the question is gone");
+        assert!(!c.suppressed(), "an untouched box suppresses nothing");
+        assert_eq!(
+            c.ask(tab(vec![named("cargo", 5)])),
+            Ask::Asked,
+            "the next close asks again"
+        );
+
+        c.click(Some(Hit::Suppress));
+        c.cancel();
+        assert!(c.suppressed(), "a ticked box counts, as it does on Esc");
+
+        let mut idle = Confirm::default();
+        idle.cancel();
+        assert!(idle.pending().is_none());
+        assert!(!idle.suppressed());
     }
 
     #[test]

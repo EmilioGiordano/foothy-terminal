@@ -348,6 +348,23 @@ fn route(suppressed: bool, question: impl FnOnce() -> Option<(modal::Question, b
     }
 }
 
+#[derive(PartialEq, Eq, Debug)]
+enum Panel {
+    Idle,
+    Draw,
+    Cancel,
+}
+
+/// A question whose panel does not fit is cancelled, never merely hidden: it
+/// would otherwise hold the keyboard with nothing on screen to answer with.
+fn panel(pending: bool, fits: bool) -> Panel {
+    match (pending, fits) {
+        (false, _) => Panel::Idle,
+        (true, true) => Panel::Draw,
+        (true, false) => Panel::Cancel,
+    }
+}
+
 struct Answer {
     repaint: bool,
     close: Option<modal::Target>,
@@ -1339,10 +1356,22 @@ impl App {
         overlay::confirm_box(self.window_px(), self.renderer.cell_size(), question)
     }
 
-    /// `None` while a question is open but the window has been shrunk past
-    /// what the panel needs: nothing of it is drawn.
     fn confirm_panel(&self) -> Option<overlay::ConfirmBox> {
         self.confirm_box(self.confirm.pending()?)
+    }
+
+    fn cancel_if_unshowable(&mut self) -> bool {
+        let pending = self.confirm.pending();
+        let state = panel(
+            pending.is_some(),
+            pending.is_some_and(|q| self.confirm_box(q).is_some()),
+        );
+        if state != Panel::Cancel {
+            return false;
+        }
+        self.confirm.cancel();
+        self.redraw_soon();
+        true
     }
 
     fn confirm_hit(&self) -> Option<modal::Hit> {
@@ -1350,9 +1379,9 @@ impl App {
     }
 
     fn confirm_event(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) -> bool {
-        // With no panel drawn there is nothing to click: swallowing the mouse
-        // would leave a dimmed window with a dead pointer.
-        let drawn = self.confirm_panel().is_some();
+        if self.cancel_if_unshowable() || self.confirm.pending().is_none() {
+            return false;
+        }
         match event {
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed
@@ -1367,13 +1396,13 @@ impl App {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } if drawn => {
+            } => {
                 let outcome = self.confirm.click(self.confirm_hit());
                 self.resolve(outcome, event_loop);
                 true
             }
-            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => drawn,
-            WindowEvent::CursorMoved { position, .. } if drawn => {
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => true,
+            WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = (position.x, position.y);
                 true
             }
@@ -1407,6 +1436,7 @@ impl App {
     }
 
     fn relayout(&mut self) {
+        self.cancel_if_unshowable();
         self.side = layout::tabs::geometry(
             self.window_rect(),
             self.sidebar,
@@ -3383,6 +3413,18 @@ mod tests {
             "a window too small for the panel asks in a dialog"
         );
         assert_eq!(walks.get(), 1, "and a window that asks pays once");
+    }
+
+    #[test]
+    fn a_question_the_window_cannot_show_is_cancelled() {
+        assert_eq!(panel(false, false), Panel::Idle);
+        assert_eq!(panel(false, true), Panel::Idle);
+        assert_eq!(panel(true, true), Panel::Draw);
+        assert_eq!(
+            panel(true, false),
+            Panel::Cancel,
+            "a pending question with no panel must release the input"
+        );
     }
 
     #[test]
