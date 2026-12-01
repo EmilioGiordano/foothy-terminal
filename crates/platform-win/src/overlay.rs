@@ -1010,7 +1010,7 @@ mod tests {
                 assert_ne!(buf[0], 0x00ff_ffff, "{win:?} was not dimmed");
             } else {
                 missed += 1;
-                assert_eq!(buf, blank, "{win:?} was dimmed with no panel on it");
+                assert!(buf == blank, "{win:?} was dimmed with no panel on it");
             }
         }
         assert!(fitted > 0 && missed > 0, "both cases must be covered");
