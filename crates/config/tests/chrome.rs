@@ -45,6 +45,7 @@ fn the_shipped_look_derives_exactly_these_colours() {
             divider: 0x002d_596e,
             close_hover: 0x00b3_4349,
             close_text: 0x00ff_ffff,
+            danger: 0x00ff_585c,
             header_focused: 0x0026_4b5c,
             header_idle: 0x001a_2f38,
             header_text: 0x00cf_ecf7,

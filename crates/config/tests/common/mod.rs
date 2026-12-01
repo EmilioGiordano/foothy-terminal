@@ -40,6 +40,7 @@ pub fn painted(c: &ChromeColors) -> Vec<(&'static str, u32, u32, f64)> {
         ("a button", c.button_text, c.background, TEXT_FLOOR),
         ("a button", c.button_text, c.row_hover, TEXT_FLOOR),
         ("the hovered x", c.close_text, c.close_hover, TEXT_FLOOR),
+        ("the danger button", c.danger, c.background, TEXT_FLOOR),
         (
             "the focused header",
             c.header_text,
