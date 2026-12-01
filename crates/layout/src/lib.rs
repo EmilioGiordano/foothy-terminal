@@ -155,6 +155,83 @@ pub struct Tree {
     next_pane: PaneId,
 }
 
+/// Leaves carry nothing: the nth leaf, depth first, is the nth pane of
+/// [`Tree::panes`], and a caller keeps its own data in that order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    Leaf,
+    Branch {
+        orientation: Orientation,
+        children: Vec<Shape>,
+        flex: Vec<f32>,
+    },
+}
+
+const MAX_SHAPE_DEPTH: usize = 32;
+
+/// A pane under this much of its branch rounds to no pixels, which leaves a
+/// live shell nobody can see or reach.
+const MIN_SHARE: f32 = 0.05;
+
+fn shares(flex: &[f32], count: usize) -> Vec<f32> {
+    let sum: f32 = flex.iter().sum();
+    let sound =
+        flex.len() == count && sum.is_finite() && flex.iter().all(|f| f.is_finite() && *f > 0.0);
+    if !sound {
+        return vec![1.0 / count as f32; count];
+    }
+    let mut shares: Vec<f32> = flex.iter().map(|f| (f / sum).max(MIN_SHARE)).collect();
+    let total: f32 = shares.iter().sum();
+    for share in &mut shares {
+        *share /= total;
+    }
+    shares
+}
+
+// Flattening and collapsing keep the leaves in order, so a caller's per-leaf
+// data still lines up with the repaired shape.
+fn repaired(shape: &Shape, depth: usize) -> Option<Shape> {
+    let Shape::Branch {
+        orientation,
+        children,
+        flex,
+    } = shape
+    else {
+        return Some(Shape::Leaf);
+    };
+    if depth >= MAX_SHAPE_DEPTH || children.is_empty() {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut kept_flex = Vec::new();
+    for (child, share) in children.iter().zip(shares(flex, children.len())) {
+        match repaired(child, depth + 1)? {
+            Shape::Branch {
+                orientation: inner,
+                children: grandchildren,
+                flex: inner_flex,
+            } if inner == *orientation => {
+                kept_flex.extend(inner_flex.iter().map(|f| f * share));
+                kept.extend(grandchildren);
+            }
+            other => {
+                kept.push(other);
+                kept_flex.push(share);
+            }
+        }
+    }
+    if kept.len() == 1 {
+        return kept.pop();
+    }
+    // Flattening multiplies the shares, so the floor has to hold again here.
+    let flex = shares(&kept_flex, kept.len());
+    Some(Shape::Branch {
+        orientation: *orientation,
+        children: kept,
+        flex,
+    })
+}
+
 impl Tree {
     /// A tree with a single pane filling everything.
     pub fn new() -> Self {
@@ -167,6 +244,74 @@ impl Tree {
             root: 0,
             vacant: Vec::new(),
             next_pane: 1,
+        }
+    }
+
+    pub fn to_shape(&self) -> Shape {
+        self.shape_of(self.root)
+    }
+
+    fn shape_of(&self, node: NodeId) -> Shape {
+        match &self.nodes[node].kind {
+            Kind::Leaf(_) => Shape::Leaf,
+            Kind::Branch {
+                orientation,
+                children,
+                flex,
+            } => Shape::Branch {
+                orientation: *orientation,
+                children: children.iter().map(|&c| self.shape_of(c)).collect(),
+                flex: flex.clone(),
+            },
+        }
+    }
+
+    pub fn from_shape(shape: &Shape) -> Option<(Self, Vec<PaneId>)> {
+        let shape = repaired(shape, 0)?;
+        let mut tree = Self {
+            nodes: Vec::new(),
+            root: 0,
+            vacant: Vec::new(),
+            next_pane: 0,
+        };
+        let mut panes = Vec::new();
+        tree.root = tree.grow(&shape, None, &mut panes);
+        Some((tree, panes))
+    }
+
+    fn grow(&mut self, shape: &Shape, parent: Option<NodeId>, panes: &mut Vec<PaneId>) -> NodeId {
+        match shape {
+            Shape::Leaf => {
+                let pane = self.next_pane;
+                self.next_pane += 1;
+                panes.push(pane);
+                self.alloc(Node {
+                    parent,
+                    kind: Kind::Leaf(pane),
+                })
+            }
+            Shape::Branch {
+                orientation,
+                children,
+                flex,
+            } => {
+                let node = self.alloc(Node {
+                    parent,
+                    kind: Kind::Branch {
+                        orientation: *orientation,
+                        children: Vec::new(),
+                        flex: flex.clone(),
+                    },
+                });
+                let grown: Vec<NodeId> = children
+                    .iter()
+                    .map(|child| self.grow(child, Some(node), panes))
+                    .collect();
+                if let Kind::Branch { children, .. } = &mut self.nodes[node].kind {
+                    *children = grown;
+                }
+                node
+            }
         }
     }
 
@@ -231,8 +376,10 @@ impl Tree {
     pub fn split_towards(&mut self, pane: PaneId, zone: DropZone) -> Option<PaneId> {
         let node = self.find(pane)?;
         let new_pane = self.next_pane;
+        if !self.insert_beside(node, new_pane, zone) {
+            return None;
+        }
         self.next_pane += 1;
-        self.insert_beside(node, new_pane, zone);
         Some(new_pane)
     }
 
@@ -252,7 +399,6 @@ impl Tree {
         let Some(parent) = self.nodes[node].parent else {
             return false;
         };
-        const MIN: f32 = 0.05;
 
         if let Kind::Branch { children, flex, .. } = &mut self.nodes[parent].kind {
             let at = children.iter().position(|&c| c == node).unwrap();
@@ -262,7 +408,8 @@ impl Tree {
                 .filter(|(i, _)| *i != at)
                 .map(|(_, f)| f)
                 .sum();
-            let target = (flex[at] + delta).clamp(MIN, 1.0 - MIN * (flex.len() - 1) as f32);
+            let target =
+                (flex[at] + delta).clamp(MIN_SHARE, 1.0 - MIN_SHARE * (flex.len() - 1) as f32);
             let applied = target - flex[at];
             if others <= 0.0 {
                 return false;
@@ -370,14 +517,21 @@ impl Tree {
         if pane == target || self.find(pane).is_none() || self.find(target).is_none() {
             return false;
         }
+        let saved = self.clone();
         if !self.detach(pane) {
+            *self = saved;
             return false;
         }
         // Detaching may have collapsed a branch, so the target is looked up again.
         let Some(target_node) = self.find(target) else {
+            *self = saved;
             return false;
         };
-        self.insert_beside(target_node, pane, zone);
+        // A refused insert would otherwise leave the detached pane nowhere.
+        if !self.insert_beside(target_node, pane, zone) {
+            *self = saved;
+            return false;
+        }
         true
     }
 
@@ -451,12 +605,28 @@ impl Tree {
         self.vacant.push(node);
     }
 
-    fn insert_beside(&mut self, target_node: NodeId, pane: PaneId, zone: DropZone) {
+    fn branches_above(&self, node: NodeId) -> usize {
+        let mut levels = 0;
+        let mut at = node;
+        while let Some(parent) = self.nodes[at].parent {
+            levels += 1;
+            at = parent;
+        }
+        levels
+    }
+
+    fn insert_beside(&mut self, target_node: NodeId, pane: PaneId, zone: DropZone) -> bool {
         let orientation = zone.orientation();
         let parent = self.nodes[target_node].parent;
         let same_axis = parent.is_some_and(|p| {
             matches!(&self.nodes[p].kind, Kind::Branch { orientation: o, .. } if *o == orientation)
         });
+
+        // `repaired` refuses a deeper shape, so a tree that grew past the limit
+        // would serialise to a session file no launch can read back.
+        if !same_axis && self.branches_above(target_node) >= MAX_SHAPE_DEPTH {
+            return false;
+        }
 
         if same_axis {
             let parent = parent.unwrap();
@@ -491,6 +661,7 @@ impl Tree {
                 flex: vec![0.5, 0.5],
             };
         }
+        true
     }
 
     /// Every draggable boundary, as hit targets `thickness` pixels wide.
@@ -573,10 +744,11 @@ impl Tree {
             return false;
         }
 
-        const MIN: f32 = 0.05;
         let (a, b) = (id.after, id.after + 1);
         // Clamped so neither neighbour is squeezed out of existence.
-        let applied = (delta / extent).max(MIN - flex[a]).min(flex[b] - MIN);
+        let applied = (delta / extent)
+            .max(MIN_SHARE - flex[a])
+            .min(flex[b] - MIN_SHARE);
         if applied.abs() < f32::EPSILON {
             return false;
         }
@@ -1368,6 +1540,482 @@ mod tests {
         assert_eq!(t.panes(), vec![0]);
         assert_eq!(t.layout(AREA)[&0], AREA);
     }
+
+    use Orientation::{Horizontal, Vertical};
+
+    fn branch(orientation: Orientation, children: Vec<Shape>, flex: &[f32]) -> Shape {
+        Shape::Branch {
+            orientation,
+            children,
+            flex: flex.to_vec(),
+        }
+    }
+
+    fn rebuilt(shape: &Shape) -> Shape {
+        Tree::from_shape(shape).expect("a tree").0.to_shape()
+    }
+
+    fn assert_same_shape(got: &Shape, want: &Shape) {
+        match (got, want) {
+            (Shape::Leaf, Shape::Leaf) => {}
+            (
+                Shape::Branch {
+                    orientation: go,
+                    children: gc,
+                    flex: gf,
+                },
+                Shape::Branch {
+                    orientation: wo,
+                    children: wc,
+                    flex: wf,
+                },
+            ) => {
+                assert_eq!(go, wo, "{got:?} against {want:?}");
+                assert_eq!(gc.len(), wc.len(), "{got:?} against {want:?}");
+                assert_eq!(gf.len(), wf.len(), "{got:?} against {want:?}");
+                for (g, w) in gf.iter().zip(wf) {
+                    assert!((g - w).abs() < 1e-4, "flex {gf:?} against {wf:?}");
+                }
+                for (g, w) in gc.iter().zip(wc) {
+                    assert_same_shape(g, w);
+                }
+            }
+            _ => panic!("{got:?} against {want:?}"),
+        }
+    }
+
+    fn rects_in_leaf_order(t: &Tree) -> Vec<Rect> {
+        let l = t.layout(AREA);
+        t.panes().iter().map(|p| l[p]).collect()
+    }
+
+    fn a_dragged_and_rearranged_tree() -> Tree {
+        let mut t = Tree::new();
+        let b = t.split(0, Horizontal).unwrap();
+        let c = t.split(b, Vertical).unwrap();
+        let d = t.split(c, Horizontal).unwrap();
+        let e = t.split(0, Vertical).unwrap();
+        for (x, y, delta) in [(50.0, 20.0, -17.0), (70.0, 50.0, 11.0), (20.0, 50.0, 23.0)] {
+            let divider = t.divider_at(x, y, AREA, 4.0).expect("a divider");
+            assert!(t.drag_divider(divider.id, delta, AREA));
+        }
+        assert!(t.move_pane(e, d, DropZone::Top));
+        t
+    }
+
+    #[test]
+    fn one_pane_is_a_leaf_and_a_leaf_is_one_pane() {
+        assert_eq!(Tree::new().to_shape(), Shape::Leaf);
+        let (t, panes) = Tree::from_shape(&Shape::Leaf).unwrap();
+        assert_eq!(panes, vec![0]);
+        assert_eq!(t.panes(), vec![0]);
+        assert_eq!(t.layout(AREA)[&0], AREA);
+    }
+
+    #[test]
+    fn a_shape_names_the_axis_the_children_and_their_shares() {
+        let mut t = Tree::new();
+        let b = t.split(0, Horizontal).unwrap();
+        t.split(b, Vertical).unwrap();
+        let divider = t.divider_at(50.0, 20.0, AREA, 4.0).unwrap();
+        assert!(t.drag_divider(divider.id, -20.0, AREA));
+        assert_same_shape(
+            &t.to_shape(),
+            &branch(
+                Horizontal,
+                vec![
+                    Shape::Leaf,
+                    branch(Vertical, vec![Shape::Leaf, Shape::Leaf], &[0.5, 0.5]),
+                ],
+                &[0.3, 0.7],
+            ),
+        );
+    }
+
+    #[test]
+    fn a_tree_rebuilt_from_its_shape_puts_every_pane_where_it_was() {
+        let t = a_dragged_and_rearranged_tree();
+        let before = rects_in_leaf_order(&t);
+        assert_eq!(before.len(), 5);
+
+        let (back, panes) = Tree::from_shape(&t.to_shape()).unwrap();
+        assert_eq!(panes, back.panes(), "the panes are not in leaf order");
+        assert_eq!(panes, vec![0, 1, 2, 3, 4]);
+        let after = rects_in_leaf_order(&back);
+        assert_eq!(after.len(), before.len());
+        for (i, (a, b)) in after.iter().zip(&before).enumerate() {
+            for (got, want) in [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)] {
+                assert!((got - want).abs() < 0.01, "leaf {i}: {a:?} was {b:?}");
+            }
+        }
+        assert_same_shape(&back.to_shape(), &t.to_shape());
+    }
+
+    #[test]
+    fn a_rebuilt_tree_is_a_working_tree() {
+        let (mut t, panes) = Tree::from_shape(&a_dragged_and_rearranged_tree().to_shape()).unwrap();
+
+        let new = t.split(panes[1], Horizontal).expect("a split");
+        assert!(!panes.contains(&new), "pane {new} already exists");
+        assert_eq!(t.len(), 6);
+
+        for pane in t.panes() {
+            let alone = t.len() == 1;
+            assert_eq!(t.close(pane), !alone, "closing {pane}");
+        }
+        let left = t.panes();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            t.layout(AREA)[&left[0]],
+            AREA,
+            "the survivor fills the area"
+        );
+
+        let (mut t, panes) = Tree::from_shape(&branch(
+            Horizontal,
+            vec![Shape::Leaf, Shape::Leaf, Shape::Leaf],
+            &[0.2, 0.3, 0.5],
+        ))
+        .unwrap();
+        assert_eq!(
+            t.neighbour(panes[0], Direction::Right, AREA),
+            Some(panes[1])
+        );
+        let divider = t.divider_at(20.0, 50.0, AREA, 4.0).expect("a divider");
+        assert!(t.drag_divider(divider.id, 10.0, AREA));
+        assert_close(t.layout(AREA)[&panes[0]].w, 30.0);
+        assert!(t.resize(panes[2], 0.1));
+        assert_close(t.layout(AREA)[&panes[2]].w, 60.0);
+    }
+
+    #[test]
+    fn a_branch_nested_in_one_of_its_own_axis_joins_it_without_moving_a_pane() {
+        let nested = branch(
+            Horizontal,
+            vec![
+                Shape::Leaf,
+                branch(Horizontal, vec![Shape::Leaf, Shape::Leaf], &[0.25, 0.75]),
+                branch(Vertical, vec![Shape::Leaf, Shape::Leaf], &[0.5, 0.5]),
+            ],
+            &[0.2, 0.4, 0.4],
+        );
+        assert_same_shape(
+            &rebuilt(&nested),
+            &branch(
+                Horizontal,
+                vec![
+                    Shape::Leaf,
+                    Shape::Leaf,
+                    Shape::Leaf,
+                    branch(Vertical, vec![Shape::Leaf, Shape::Leaf], &[0.5, 0.5]),
+                ],
+                &[0.2, 0.1, 0.3, 0.4],
+            ),
+        );
+        let (t, panes) = Tree::from_shape(&nested).unwrap();
+        assert_eq!(panes.len(), 5);
+        let l = t.layout(AREA);
+        assert_close(l[&panes[1]].x, 20.0);
+        assert_close(l[&panes[1]].w, 10.0);
+        assert_close(l[&panes[2]].x, 30.0);
+        assert_close(l[&panes[2]].w, 30.0);
+        assert_close(l[&panes[4]].y, 50.0);
+    }
+
+    #[test]
+    fn a_branch_with_one_child_is_replaced_by_that_child() {
+        assert_eq!(
+            rebuilt(&branch(Horizontal, vec![Shape::Leaf], &[1.0])),
+            Shape::Leaf
+        );
+        assert_eq!(
+            rebuilt(&branch(
+                Vertical,
+                vec![branch(Horizontal, vec![Shape::Leaf], &[1.0])],
+                &[1.0]
+            )),
+            Shape::Leaf
+        );
+
+        let column = branch(Vertical, vec![Shape::Leaf, Shape::Leaf], &[0.5, 0.5]);
+        assert_same_shape(
+            &rebuilt(&branch(Horizontal, vec![column.clone()], &[1.0])),
+            &column,
+        );
+
+        let promoted_into_its_own_axis = branch(
+            Vertical,
+            vec![branch(Horizontal, vec![column], &[1.0]), Shape::Leaf],
+            &[0.5, 0.5],
+        );
+        assert_same_shape(
+            &rebuilt(&promoted_into_its_own_axis),
+            &branch(
+                Vertical,
+                vec![Shape::Leaf, Shape::Leaf, Shape::Leaf],
+                &[0.25, 0.25, 0.5],
+            ),
+        );
+    }
+
+    #[test]
+    fn shares_that_cannot_be_trusted_become_equal_ones() {
+        let three = || vec![Shape::Leaf, Shape::Leaf, Shape::Leaf];
+        let third = 1.0 / 3.0;
+        for bad in [
+            &[f32::NAN, 0.5, 0.5][..],
+            &[0.5, f32::INFINITY, 0.5],
+            &[f32::MAX, f32::MAX, f32::MAX],
+            &[-0.5, 1.0, 0.5],
+            &[0.0, 0.5, 0.5],
+            &[0.5, 0.5],
+            &[0.25, 0.25, 0.25, 0.25],
+            &[],
+        ] {
+            let (t, panes) = Tree::from_shape(&branch(Horizontal, three(), bad)).unwrap();
+            assert_same_shape(
+                &t.to_shape(),
+                &branch(Horizontal, three(), &[third, third, third]),
+            );
+            let l = t.layout(AREA);
+            for pane in panes {
+                assert!((l[&pane].w - 100.0 * third).abs() < 0.01, "{bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shares_that_do_not_add_up_to_one_keep_their_proportions() {
+        for (given, want) in [
+            (&[2.0, 6.0][..], [0.25, 0.75]),
+            (&[0.1, 0.1], [0.5, 0.5]),
+            (&[0.3, 0.7], [0.3, 0.7]),
+        ] {
+            let two = vec![Shape::Leaf, Shape::Leaf];
+            let (t, panes) = Tree::from_shape(&branch(Vertical, two.clone(), given)).unwrap();
+            assert_same_shape(&t.to_shape(), &branch(Vertical, two, &want));
+            let l = t.layout(AREA);
+            assert_close(l[&panes[0]].h, 100.0 * want[0]);
+            assert_close(l[&panes[1]].y, 100.0 * want[0]);
+        }
+    }
+
+    #[test]
+    fn a_share_too_small_to_see_is_lifted_until_the_pane_can_be_grabbed() {
+        let floor = AREA.w * MIN_SHARE * 0.9;
+        let two = vec![Shape::Leaf, Shape::Leaf];
+        for tiny in [1e-20f32, 1e-6, 0.001, 0.02] {
+            let (t, panes) =
+                Tree::from_shape(&branch(Horizontal, two.clone(), &[tiny, 1.0])).unwrap();
+            let l = t.layout(AREA);
+            assert!(l[&panes[0]].w >= floor, "{tiny}: {:?}", l[&panes[0]]);
+            assert_close(l[&panes[0]].w + l[&panes[1]].w, AREA.w);
+        }
+
+        let mut nested = branch(Horizontal, two.clone(), &[1e-20, 1.0]);
+        for _ in 0..6 {
+            nested = branch(Horizontal, vec![nested, Shape::Leaf], &[1e-20, 1.0]);
+        }
+        let (t, panes) = Tree::from_shape(&nested).unwrap();
+        let l = t.layout(AREA);
+        assert_eq!(panes.len(), 8);
+        let mut total = 0.0;
+        for pane in &panes {
+            assert!(l[pane].w >= 2.0, "pane {pane}: {:?}", l[pane]);
+            total += l[pane].w;
+        }
+        assert_close(total, AREA.w);
+    }
+
+    #[test]
+    fn a_branch_with_no_children_is_refused_wherever_it_is() {
+        assert!(Tree::from_shape(&branch(Horizontal, vec![], &[])).is_none());
+        assert!(Tree::from_shape(&branch(Horizontal, vec![], &[1.0])).is_none());
+        let inside = branch(
+            Horizontal,
+            vec![Shape::Leaf, branch(Vertical, vec![], &[])],
+            &[0.5, 0.5],
+        );
+        assert!(Tree::from_shape(&inside).is_none());
+    }
+
+    fn nested(depth: usize) -> Shape {
+        let mut shape = Shape::Leaf;
+        for level in 0..depth {
+            let orientation = if level % 2 == 0 { Horizontal } else { Vertical };
+            shape = branch(orientation, vec![Shape::Leaf, shape], &[0.5, 0.5]);
+        }
+        shape
+    }
+
+    #[test]
+    fn nesting_is_followed_to_a_limit_and_refused_past_it() {
+        let (deepest, panes) = Tree::from_shape(&nested(MAX_SHAPE_DEPTH)).expect("the limit");
+        assert_eq!(panes.len(), MAX_SHAPE_DEPTH + 1);
+        assert_eq!(deepest.layout(AREA).len(), MAX_SHAPE_DEPTH + 1);
+
+        assert!(Tree::from_shape(&nested(MAX_SHAPE_DEPTH + 1)).is_none());
+        assert!(Tree::from_shape(&nested(5_000)).is_none());
+
+        let mut chain = Shape::Leaf;
+        for _ in 0..5_000 {
+            chain = branch(Horizontal, vec![chain], &[1.0]);
+        }
+        assert!(
+            Tree::from_shape(&chain).is_none(),
+            "a chain that would collapse to one pane is still not followed"
+        );
+    }
+
+    fn depth_of(shape: &Shape) -> usize {
+        match shape {
+            Shape::Leaf => 0,
+            Shape::Branch { children, .. } => 1 + children.iter().map(depth_of).max().unwrap_or(0),
+        }
+    }
+
+    /// Alternating splits, each one nesting a branch, until one more would not
+    /// fit. Returns the tree and the leaf at the bottom of the nesting.
+    fn at_the_nesting_limit() -> (Tree, PaneId) {
+        let mut t = Tree::new();
+        let mut leaf = 0;
+        for level in 0..MAX_SHAPE_DEPTH {
+            let zone = if level % 2 == 0 {
+                DropZone::Right
+            } else {
+                DropZone::Bottom
+            };
+            leaf = t
+                .split_towards(leaf, zone)
+                .unwrap_or_else(|| panic!("split {level} is still within the limit"));
+        }
+        (t, leaf)
+    }
+
+    /// Past the limit on purpose, which `from_shape` would refuse: a tree built
+    /// by an older build has to keep working.
+    fn grown_past_the_limit(levels: usize) -> (Tree, Vec<PaneId>) {
+        let mut t = Tree {
+            nodes: Vec::new(),
+            root: 0,
+            vacant: Vec::new(),
+            next_pane: 0,
+        };
+        let mut panes = Vec::new();
+        t.root = t.grow(&nested(levels), None, &mut panes);
+        (t, panes)
+    }
+
+    #[test]
+    fn splits_stop_one_short_of_a_shape_that_cannot_be_read_back() {
+        let (t, _) = at_the_nesting_limit();
+        assert_eq!(depth_of(&t.to_shape()), MAX_SHAPE_DEPTH);
+        assert_eq!(t.len(), MAX_SHAPE_DEPTH + 1);
+        assert!(
+            Tree::from_shape(&t.to_shape()).is_some(),
+            "the deepest reachable tree must still be readable"
+        );
+    }
+
+    #[test]
+    fn the_split_that_would_nest_past_the_limit_changes_nothing() {
+        let (mut t, deepest) = at_the_nesting_limit();
+        let shape = t.to_shape();
+        let panes = t.panes();
+        let rects = rects_in_leaf_order(&t);
+
+        assert_eq!(
+            t.split_towards(deepest, DropZone::Right),
+            None,
+            "a perpendicular split would nest one branch too many"
+        );
+        assert_eq!(t.to_shape(), shape, "the tree was left changed");
+        assert_eq!(t.panes(), panes, "the panes were left changed");
+        assert_eq!(rects_in_leaf_order(&t), rects);
+
+        // The refused pane id must not have been spent either.
+        let next = t.split_towards(deepest, DropZone::Bottom).expect("a split");
+        assert_eq!(next, panes.len() as PaneId);
+    }
+
+    #[test]
+    fn a_split_on_the_axis_it_already_sits_on_still_works_at_the_limit() {
+        let (mut t, deepest) = at_the_nesting_limit();
+        let new = t
+            .split_towards(deepest, DropZone::Bottom)
+            .expect("joining a branch nests nothing");
+        assert_eq!(depth_of(&t.to_shape()), MAX_SHAPE_DEPTH);
+        assert!(Tree::from_shape(&t.to_shape()).is_some());
+
+        let l = t.layout(AREA);
+        assert_close(l[&deepest].h, l[&new].h);
+        assert_close(l[&deepest].w, l[&new].w);
+    }
+
+    #[test]
+    fn a_move_that_would_nest_past_the_limit_changes_nothing() {
+        let (mut t, deepest) = at_the_nesting_limit();
+        // A third child, so detaching it collapses no branch and the target
+        // stays as deep as it was.
+        let third = t.split_towards(deepest, DropZone::Bottom).expect("a split");
+        let shape = t.to_shape();
+        let panes = t.panes();
+
+        assert!(
+            !t.move_pane(third, deepest, DropZone::Right),
+            "a perpendicular drop would nest one branch too many"
+        );
+        assert_eq!(t.to_shape(), shape, "the tree was left changed");
+        assert_eq!(t.panes(), panes, "a pane was detached and never put back");
+    }
+
+    #[test]
+    fn a_tree_deeper_than_the_limit_keeps_working() {
+        let levels = MAX_SHAPE_DEPTH + 4;
+        let (mut t, panes) = grown_past_the_limit(levels);
+        assert_eq!(depth_of(&t.to_shape()), levels);
+        assert_eq!(t.layout(AREA).len(), panes.len());
+
+        // `nested` makes the innermost branch Horizontal, and the deepest leaf
+        // is its last child.
+        let deepest = *panes.last().expect("a pane");
+        assert_eq!(
+            t.split_towards(deepest, DropZone::Bottom),
+            None,
+            "an already too deep tree must not be deepened further"
+        );
+        assert!(
+            t.split_towards(deepest, DropZone::Right).is_some(),
+            "joining an existing branch must not be refused"
+        );
+
+        for pane in t.panes() {
+            let alone = t.len() == 1;
+            assert_eq!(t.close(pane), !alone, "closing {pane}");
+        }
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.layout(AREA)[&t.panes()[0]], AREA);
+    }
+
+    #[test]
+    fn nesting_splits_never_outgrow_what_can_be_read_back() {
+        let (mut t, mut leaf) = at_the_nesting_limit();
+        for level in 0..200 {
+            let zone = if level % 2 == 0 {
+                DropZone::Right
+            } else {
+                DropZone::Bottom
+            };
+            if let Some(new) = t.split_towards(leaf, zone) {
+                leaf = new;
+            }
+            assert!(
+                Tree::from_shape(&t.to_shape()).is_some(),
+                "after {level} further splits the tree no longer reads back"
+            );
+        }
+        assert!(depth_of(&t.to_shape()) <= MAX_SHAPE_DEPTH);
+    }
 }
 
 #[cfg(test)]
@@ -1402,6 +2050,11 @@ mod fuzz {
 
         let rects = t.layout(area);
         assert_eq!(rects.len(), panes.len(), "layout and tree disagree");
+
+        assert!(
+            Tree::from_shape(&t.to_shape()).is_some(),
+            "the tree serialises to a shape it cannot read back"
+        );
 
         let total: f32 = rects.values().map(|r| r.w * r.h).sum();
         assert!(
@@ -1469,6 +2122,145 @@ mod fuzz {
                     }
                 }
             }
+        }
+    }
+
+    fn garbage(rng: &mut Lcg, depth: usize) -> Shape {
+        if depth == 0 || rng.below(3) == 0 {
+            return Shape::Leaf;
+        }
+        let count = if rng.below(12) == 0 {
+            0
+        } else {
+            1 + rng.below(4)
+        };
+        let shares = if rng.below(4) == 0 {
+            rng.below(6)
+        } else {
+            count
+        };
+        Shape::Branch {
+            orientation: if rng.below(2) == 0 {
+                Orientation::Horizontal
+            } else {
+                Orientation::Vertical
+            },
+            children: (0..count).map(|_| garbage(rng, depth - 1)).collect(),
+            flex: (0..shares)
+                .map(|_| match rng.below(10) {
+                    0 => f32::NAN,
+                    1 => -1.0,
+                    2 => 0.0,
+                    3 => f32::INFINITY,
+                    _ => 0.1 + rng.below(20) as f32 / 10.0,
+                })
+                .collect(),
+        }
+    }
+
+    fn leaves(shape: &Shape) -> usize {
+        match shape {
+            Shape::Leaf => 1,
+            Shape::Branch { children, .. } => children.iter().map(leaves).sum(),
+        }
+    }
+
+    fn has_an_empty_branch(shape: &Shape) -> bool {
+        match shape {
+            Shape::Leaf => false,
+            Shape::Branch { children, .. } => {
+                children.is_empty() || children.iter().any(has_an_empty_branch)
+            }
+        }
+    }
+
+    fn check_repaired(shape: &Shape) {
+        let Shape::Branch {
+            orientation,
+            children,
+            flex,
+        } = shape
+        else {
+            return;
+        };
+        assert!(children.len() >= 2, "a branch of {}", children.len());
+        assert_eq!(flex.len(), children.len());
+        assert!(flex.iter().all(|f| f.is_finite() && *f > 0.0), "{flex:?}");
+        let sum: f32 = flex.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-3, "{flex:?} adds up to {sum}");
+        for child in children {
+            if let Shape::Branch { orientation: o, .. } = child {
+                assert_ne!(o, orientation, "nested in its own axis");
+            }
+            check_repaired(child);
+        }
+    }
+
+    #[test]
+    fn a_shape_made_of_garbage_is_refused_or_repaired_and_never_panics() {
+        let area = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        let (mut refused, mut rebuilt) = (0, 0);
+        for seed in 0..400u64 {
+            let mut rng = Lcg(seed.wrapping_mul(0x9E3779B9) + 1);
+            let shape = garbage(&mut rng, 6);
+            match Tree::from_shape(&shape) {
+                None => {
+                    assert!(has_an_empty_branch(&shape), "refused: {shape:?}");
+                    refused += 1;
+                }
+                Some((t, panes)) => {
+                    assert!(!has_an_empty_branch(&shape), "accepted: {shape:?}");
+                    assert_eq!(panes.len(), leaves(&shape), "{shape:?}");
+                    assert_eq!(panes, t.panes());
+                    check_invariants(&t, area);
+                    check_repaired(&t.to_shape());
+                    rebuilt += 1;
+                }
+            }
+        }
+        assert!(
+            refused > 20 && rebuilt > 20,
+            "{refused} refused, {rebuilt} rebuilt"
+        );
+    }
+
+    #[test]
+    fn a_random_tree_survives_its_own_shape() {
+        let area = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        for seed in 0..40u64 {
+            let mut rng = Lcg(seed.wrapping_mul(0x9E3779B9) + 1);
+            let mut t = Tree::new();
+            for _ in 0..60 {
+                let panes = t.panes();
+                let pane = panes[rng.below(panes.len())];
+                match rng.below(10) {
+                    0..=4 => {
+                        let o = if rng.below(2) == 0 {
+                            Orientation::Horizontal
+                        } else {
+                            Orientation::Vertical
+                        };
+                        t.split(pane, o);
+                    }
+                    5..=6 => {
+                        t.close(pane);
+                    }
+                    _ => {
+                        t.resize(pane, (rng.below(21) as f32 - 10.0) / 50.0);
+                    }
+                }
+            }
+
+            let (back, panes) = Tree::from_shape(&t.to_shape()).expect("its own shape");
+            check_invariants(&back, area);
+            let (was, now) = (t.layout(area), back.layout(area));
+            for (old, new) in t.panes().iter().zip(&panes) {
+                let (a, b) = (was[old], now[new]);
+                let off =
+                    (a.x - b.x).abs() + (a.y - b.y).abs() + (a.w - b.w).abs() + (a.h - b.h).abs();
+                assert!(off < 0.05, "seed {seed}: {b:?} was {a:?}");
+            }
+            assert_eq!(t.len(), panes.len());
         }
     }
 

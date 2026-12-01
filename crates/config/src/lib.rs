@@ -124,6 +124,7 @@ pub struct Settings {
     pub theme: Option<String>,
     pub initial_variant: Option<Variant>,
     pub working_directory: Option<String>,
+    pub restore_session: Option<bool>,
 }
 
 impl Settings {
@@ -140,6 +141,7 @@ impl Settings {
             theme: over.theme.or(base.theme),
             initial_variant: over.initial_variant.or(base.initial_variant),
             working_directory: over.working_directory.or(base.working_directory),
+            restore_session: over.restore_session.or(base.restore_session),
         }
     }
 }
@@ -230,6 +232,7 @@ pub struct Config {
     pub prompt: bool,
     pub prompt_style: ChipStyle,
     pub working_directory: Option<String>,
+    pub restore_session: bool,
     pub variant: Variant,
     pub colors: Colors,
     pub tab_icons: BTreeMap<String, String>,
@@ -285,6 +288,7 @@ impl Default for Config {
             prompt: true,
             prompt_style: ChipStyle::Surface,
             working_directory: None,
+            restore_session: true,
             variant: Variant::Dark,
             colors: Colors {
                 foreground: DEFAULT_FOREGROUND,
@@ -340,6 +344,7 @@ impl Partial {
             prompt: self.settings.prompt.unwrap_or(d.prompt),
             prompt_style: self.settings.prompt_style.unwrap_or(d.prompt_style),
             working_directory: self.settings.working_directory.clone(),
+            restore_session: self.settings.restore_session.unwrap_or(d.restore_session),
             variant,
             colors: Colors {
                 foreground: c.foreground.unwrap_or(d.colors.foreground),

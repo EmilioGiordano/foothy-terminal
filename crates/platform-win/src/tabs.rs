@@ -9,6 +9,7 @@ use layout::icon::{self, Icon, Place};
 use layout::tabs::{Strip, TabId};
 
 use crate::panes::Panes;
+use crate::session::{self, Session};
 use crate::sidebar::Item;
 
 #[derive(Default)]
@@ -20,6 +21,8 @@ struct Meta {
     activity: bool,
     command: Option<String>,
     place: Place,
+    /// Until a restored tab is shown, what it prints is its shell starting.
+    unseen: bool,
 }
 
 impl Meta {
@@ -148,10 +151,21 @@ pub fn close_message(title: &str) -> String {
     format!("\"{title}\" still has a command running. Closing the tab ends it.\n\nClose it anyway?")
 }
 
+pub fn close_window_message(panes: usize, tabs: usize) -> String {
+    let running = match (panes, tabs) {
+        (1, _) => "1 pane is still running a command".to_string(),
+        (panes, 1) => format!("{panes} panes are still running commands"),
+        (panes, tabs) => format!("{panes} panes in {tabs} tabs are still running commands"),
+    };
+    let ends = if panes == 1 { "it" } else { "them" };
+    format!("{running}. Closing the window ends {ends}.\n\nClose anyway?")
+}
+
 pub struct Pumped {
     pub visible: bool,
     pub flagged: bool,
     pub more: bool,
+    pub moved: bool,
 }
 
 pub struct Reaped {
@@ -178,6 +192,66 @@ impl Tabs {
             home,
             rename: None,
         }
+    }
+
+    pub fn restored(
+        home: Option<PathBuf>,
+        tabs: Vec<(Option<String>, Panes)>,
+        active: usize,
+    ) -> Option<(Self, Panes)> {
+        let mut strip = Strip::new();
+        let mut ids = vec![strip.active()];
+        for _ in 1..tabs.len() {
+            ids.push(strip.add());
+        }
+        strip.go_to(if active < tabs.len() { active } else { 0 });
+        let shown = strip.active();
+
+        let mut front = None;
+        let mut background = HashMap::new();
+        let mut meta = HashMap::new();
+        for (id, (name, panes)) in ids.into_iter().zip(tabs) {
+            meta.insert(
+                id,
+                Meta {
+                    name,
+                    unseen: id != shown,
+                    ..Default::default()
+                },
+            );
+            if id == shown {
+                front = Some(panes);
+            } else {
+                background.insert(id, panes);
+            }
+        }
+        let tabs = Self {
+            strip,
+            background,
+            meta,
+            home,
+            rename: None,
+        };
+        Some((tabs, front?))
+    }
+
+    pub fn snapshot(&self, active: &Panes) -> Session {
+        let shown = self.strip.active();
+        let mut tabs: Vec<session::Tab> = Vec::new();
+        let mut at = 0;
+        for id in self.strip.tabs() {
+            let panes = if *id == shown {
+                at = tabs.len();
+                active
+            } else if let Some(hidden) = self.background.get(id) {
+                hidden
+            } else {
+                continue;
+            };
+            let name = self.meta.get(id).and_then(|meta| meta.name.clone());
+            tabs.push(panes.snapshot(name));
+        }
+        Session { tabs, active: at }
     }
 
     pub fn len(&self) -> usize {
@@ -297,6 +371,7 @@ impl Tabs {
             .insert(was, std::mem::replace(active, incoming));
         if let Some(meta) = self.meta.get_mut(&now) {
             meta.activity = false;
+            meta.unseen = false;
         }
         true
     }
@@ -361,6 +436,7 @@ impl Tabs {
         }
         if let Some(meta) = self.meta.get_mut(&now) {
             meta.activity = false;
+            meta.unseen = false;
         }
         true
     }
@@ -372,13 +448,16 @@ impl Tabs {
             visible: front.read,
             flagged: false,
             more: front.more,
+            moved: front.moved,
         };
         for (id, panes) in &mut self.background {
             let back = panes.pump(now);
             out.more |= back.more;
+            out.moved |= back.moved;
             if back.read
                 && let Some(meta) = self.meta.get_mut(id)
                 && !meta.activity
+                && !meta.unseen
             {
                 meta.activity = true;
                 out.flagged = true;
@@ -1492,5 +1571,261 @@ mod tests {
             close_message("foothy"),
             "\"foothy\" still has a command running. Closing the tab ends it.\n\nClose it anyway?"
         );
+    }
+
+    #[test]
+    fn the_window_question_counts_what_closing_would_end() {
+        assert_eq!(
+            close_window_message(1, 1),
+            "1 pane is still running a command. Closing the window ends it.\n\nClose anyway?"
+        );
+        assert_eq!(
+            close_window_message(3, 1),
+            "3 panes are still running commands. Closing the window ends them.\n\nClose anyway?"
+        );
+        assert_eq!(
+            close_window_message(4, 2),
+            "4 panes in 2 tabs are still running commands. Closing the window ends them.\n\nClose anyway?"
+        );
+        assert_eq!(
+            close_window_message(1, 3),
+            "1 pane is still running a command. Closing the window ends it.\n\nClose anyway?",
+            "one pane names no tab count, whatever the tab it sits in"
+        );
+    }
+
+    fn names(session: &Session) -> Vec<&str> {
+        session
+            .tabs
+            .iter()
+            .map(|tab| tab.name.as_deref().unwrap_or("-"))
+            .collect()
+    }
+
+    fn folders(session: &Session) -> Vec<String> {
+        session
+            .tabs
+            .iter()
+            .map(|tab| tab.dirs[0].as_deref().map(folder_name).unwrap_or_default())
+            .collect()
+    }
+
+    fn three(named: Option<&str>) -> Vec<(Option<String>, Panes)> {
+        vec![
+            (None, tagged("a")),
+            (named.map(str::to_string), tagged("b")),
+            (None, tagged("c")),
+        ]
+    }
+
+    #[test]
+    fn a_snapshot_follows_every_tab_opened_renamed_moved_and_closed() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b"]);
+        let saved = tabs.snapshot(&active);
+        assert_eq!(folders(&saved), ["a", "b"]);
+        assert_eq!(names(&saved), ["-", "-"]);
+        assert_eq!(saved.active, 1);
+        assert_eq!(saved.tabs[1], active.snapshot(None));
+
+        tabs.add(&mut active, tagged("c"));
+        rename(&mut tabs, &active, "build");
+        let saved = tabs.snapshot(&active);
+        assert_eq!(folders(&saved), ["a", "b", "c"]);
+        assert_eq!(names(&saved), ["-", "-", "build"]);
+        assert_eq!(saved.active, 2);
+
+        assert!(tabs.move_up());
+        let saved = tabs.snapshot(&active);
+        assert_eq!(folders(&saved), ["a", "c", "b"]);
+        assert_eq!(names(&saved), ["-", "build", "-"]);
+        assert_eq!(saved.active, 1);
+
+        assert!(tabs.activate(&mut active, ids[0]));
+        let saved = tabs.snapshot(&active);
+        assert_eq!(folders(&saved), ["a", "c", "b"]);
+        assert_eq!(saved.active, 0);
+
+        assert!(tabs.close(&mut active, ids[1]));
+        let saved = tabs.snapshot(&active);
+        assert_eq!(folders(&saved), ["a", "c"]);
+        assert_eq!(names(&saved), ["-", "build"]);
+        assert_eq!(saved.active, 0);
+
+        tabs.rename_start(&active);
+        type_in(&mut tabs, "-wip");
+        assert_eq!(
+            names(&tabs.snapshot(&active)),
+            ["-", "build"],
+            "a name still being typed is not one yet"
+        );
+    }
+
+    #[test]
+    fn restored_tabs_come_back_in_order_with_their_names_and_the_one_that_was_on_screen() {
+        let home = Some(PathBuf::from(r"C:\Users\ana"));
+        let (mut tabs, active) = Tabs::restored(home.clone(), three(Some("build")), 1).unwrap();
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs.active_index(), 1);
+        assert_eq!(tag(&active), "b");
+        assert_eq!(titles(&mut tabs, &active), ["a", "build", "c"]);
+        assert_eq!(tabs.home, home);
+        assert_eq!(tabs.renaming(), None);
+        let saved = tabs.snapshot(&active);
+        assert_eq!(folders(&saved), ["a", "b", "c"]);
+        assert_eq!(names(&saved), ["-", "build", "-"]);
+        assert_eq!(saved.active, 1);
+
+        for (asked, shown) in [(0, "a"), (2, "c"), (3, "a"), (usize::MAX, "a")] {
+            let (mut tabs, active) = Tabs::restored(None, three(None), asked).unwrap();
+            assert_eq!(tag(&active), shown, "asked for tab {asked}");
+            check(&mut tabs, &active);
+        }
+
+        let (mut one, only) = Tabs::restored(None, vec![(None, tagged("a"))], 0).unwrap();
+        assert_eq!(one.len(), 1);
+        check(&mut one, &only);
+        assert!(Tabs::restored(None, Vec::new(), 0).is_none());
+    }
+
+    #[test]
+    fn a_restored_strip_is_a_working_one() {
+        let (mut tabs, mut active) = Tabs::restored(None, three(None), 1).unwrap();
+        let ids: Vec<TabId> = (0..3).map(|i| tabs.id_at(i).unwrap()).collect();
+
+        assert!(tabs.select_next(&mut active));
+        assert_eq!(tag(&active), "c");
+        check(&mut tabs, &active);
+
+        let fourth = tabs.add(&mut active, tagged("d"));
+        assert!(!ids.contains(&fourth), "tab {fourth} already exists");
+        assert_eq!(titles(&mut tabs, &active), ["a", "b", "c", "d"]);
+        check(&mut tabs, &active);
+
+        assert!(tabs.move_up());
+        assert!(tabs.close(&mut active, ids[0]));
+        assert_eq!(titles(&mut tabs, &active), ["b", "d", "c"]);
+        assert!(tabs.activate(&mut active, ids[1]));
+        assert_eq!(tag(&active), "b");
+        check(&mut tabs, &active);
+    }
+
+    #[test]
+    fn a_restored_tab_is_not_flagged_for_what_its_shell_prints_before_it_is_first_shown() {
+        let home = Path::new(r"C:\Users\ana");
+        let (hidden, wire) = on_a_wire(home);
+        let built = vec![(None, hidden), (None, tagged("b"))];
+        let (mut tabs, mut active) = Tabs::restored(None, built, 1).unwrap();
+        let (first, second) = (tabs.id_at(0).unwrap(), tabs.id_at(1).unwrap());
+
+        wire.say(b"PS C:\\Users\\ana> ");
+        let pumped = tabs.pump(&mut active, Instant::now());
+        assert!(!pumped.flagged && !pumped.visible);
+        assert!(
+            !tabs.items(&active)[0].activity,
+            "a shell starting up is not news"
+        );
+        assert!(
+            hidden_screen(&tabs, first).contains("PS C:"),
+            "it is still read"
+        );
+
+        assert!(tabs.activate(&mut active, first));
+        assert!(tabs.activate(&mut active, second));
+        wire.say(b"done");
+        let pumped = tabs.pump(&mut active, Instant::now());
+        assert!(
+            pumped.flagged,
+            "once it has been seen, output is news again"
+        );
+        assert!(tabs.items(&active)[0].activity);
+    }
+
+    #[test]
+    fn a_restored_tab_shown_because_its_neighbour_closed_counts_as_seen() {
+        let (hidden, wire) = on_a_wire(Path::new(r"C:\Users\ana"));
+        let built = vec![(None, tagged("a")), (None, hidden)];
+        let (mut tabs, mut active) = Tabs::restored(None, built, 0).unwrap();
+        let first = tabs.id_at(0).unwrap();
+
+        assert!(tabs.close(&mut active, first));
+        tabs.add(&mut active, tagged("c"));
+        wire.say(b"done");
+        assert!(tabs.pump(&mut active, Instant::now()).flagged);
+    }
+
+    #[test]
+    fn the_restored_tab_that_starts_on_screen_has_been_seen() {
+        let (front, wire) = on_a_wire(Path::new(r"C:\Users\ana"));
+        let built = vec![(None, front), (None, tagged("b"))];
+        let (mut tabs, mut active) = Tabs::restored(None, built, 0).unwrap();
+
+        assert!(tabs.select_next(&mut active));
+        wire.say(b"done");
+        assert!(tabs.pump(&mut active, Instant::now()).flagged);
+    }
+
+    #[test]
+    fn a_session_saved_and_restored_is_the_session_that_was_saved() {
+        let root =
+            std::env::temp_dir().join(format!("foothy-session-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for sub in ["left", "right", "solo"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+
+        let mut tabs = Tabs::new(None);
+        let mut active = at(&root.join("left"));
+        let split = active.split(layout::DropZone::Right).expect("a split");
+        let mut right = bare("right");
+        right.cwd = Some(root.join("right"));
+        active.panes.insert(split, right);
+        let divider = Panes::divider_at(&active.dividers(AREA), 400.0, 300.0).expect("a divider");
+        assert!(active.drag(divider.id, -200.0, AREA));
+        active.focus = 0;
+        tabs.add(&mut active, at(&root.join("solo")));
+        rename(&mut tabs, &active, "notes");
+        assert!(tabs.move_up());
+        let saved = tabs.snapshot(&active);
+        assert_eq!(names(&saved), ["notes", "-"]);
+        assert_eq!(saved.tabs[1].dirs.len(), 2);
+
+        session::save_in(&root, &saved).unwrap();
+        let text = session::read_in(&root)
+            .expect("a readable file")
+            .expect("a file");
+        let salvaged = session::Session::parse(&text).expect("a session");
+        assert_eq!(salvaged.dropped, 0);
+        let loaded = salvaged.session;
+        assert_eq!(loaded, saved);
+
+        let template = Panes::new(19, 10);
+        let built = loaded
+            .tabs
+            .iter()
+            .map(|tab| {
+                let made = crate::panes::plan(tab, None, |d| d.is_dir()).expect("a plan");
+                let cells = |w: usize, h: usize| TermSize::new(w / 10, h / 19);
+                let panes = template.restore_with(made, None, AREA, cells, None, |_| {
+                    let mut cmd = CommandBuilder::new("cmd.exe");
+                    cmd.args(["/D", "/K"]);
+                    cmd
+                });
+                (tab.name.clone(), panes)
+            })
+            .collect();
+        let (mut restored, front) = Tabs::restored(None, built, loaded.active).expect("tabs");
+
+        assert_eq!(restored.snapshot(&front), saved);
+        assert_eq!(titles(&mut restored, &front), ["notes", "left"]);
+        assert_eq!(front.len(), 1);
+        assert_eq!(
+            restored
+                .shell_pids(&front, restored.id_at(1).unwrap())
+                .len(),
+            2
+        );
+
+        drop((restored, front));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
