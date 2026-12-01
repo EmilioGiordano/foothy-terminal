@@ -1224,6 +1224,18 @@ impl App {
         let Some(question) = self.question(target) else {
             return modal::Ask::Proceed;
         };
+        if self.confirm.suppressed() {
+            return modal::Ask::Proceed;
+        }
+        // A window too small for the panel would dim everything and show no
+        // control at all, so the question goes to a window that can show it.
+        if self.confirm_box(&question).is_none() {
+            let body = question.body().join("\n");
+            if chrome::confirm(self.hwnd as _, question.label(), &body) {
+                return modal::Ask::Proceed;
+            }
+            return modal::Ask::Refused;
+        }
         let asked = self.confirm.ask(question);
         if asked == modal::Ask::Asked {
             self.checked_running = Some(Instant::now());
@@ -1260,15 +1272,26 @@ impl App {
         }
     }
 
+    fn confirm_box(&self, question: &modal::Question) -> Option<overlay::ConfirmBox> {
+        overlay::confirm_box(self.window_px(), self.renderer.cell_size(), question)
+    }
+
+    /// `None` while a question is open but the window has been shrunk past
+    /// what the panel needs: nothing of it is drawn.
+    fn confirm_panel(&self) -> Option<overlay::ConfirmBox> {
+        self.confirm_box(self.confirm.pending()?)
+    }
+
     fn confirm_hit(&self) -> Option<modal::Hit> {
-        let question = self.confirm.pending()?;
-        let panel = overlay::confirm_box(self.window_px(), self.renderer.cell_size(), question)?;
-        panel.hit(self.mouse.0, self.mouse.1)
+        self.confirm_panel()?.hit(self.mouse.0, self.mouse.1)
     }
 
     /// While a question is open nothing reaches the panes, the palette or the
     /// sidebar. Returns true when the event was the question's.
     fn confirm_event(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) -> bool {
+        // With no panel drawn there is nothing to click: swallowing the mouse
+        // would leave a dimmed window with a dead pointer.
+        let drawn = self.confirm_panel().is_some();
         match event {
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed
@@ -1283,13 +1306,13 @@ impl App {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => {
+            } if drawn => {
                 let outcome = self.confirm.click(self.confirm_hit());
                 self.resolve(outcome, event_loop);
                 true
             }
-            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => true,
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => drawn,
+            WindowEvent::CursorMoved { position, .. } if drawn => {
                 self.mouse = (position.x, position.y);
                 true
             }
@@ -1298,14 +1321,14 @@ impl App {
     }
 
     fn close_window(&mut self, event_loop: &ActiveEventLoop) {
-        if self.ask(modal::Target::Window) == modal::Ask::Asked {
+        if self.ask(modal::Target::Window) != modal::Ask::Proceed {
             return;
         }
         event_loop.exit();
     }
 
     fn close_tab(&mut self, id: TabId, event_loop: &ActiveEventLoop) {
-        if self.ask(modal::Target::Tab(id)) == modal::Ask::Asked {
+        if self.ask(modal::Target::Tab(id)) != modal::Ask::Proceed {
             return;
         }
         self.close_tab_now(id, event_loop);

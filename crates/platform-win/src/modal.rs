@@ -65,6 +65,7 @@ pub enum Outcome {
 pub enum Ask {
     Proceed,
     Asked,
+    Refused,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -281,6 +282,10 @@ pub struct Confirm {
 impl Confirm {
     pub fn pending(&self) -> Option<&Question> {
         self.pending.as_ref()
+    }
+
+    pub fn suppressed(&self) -> bool {
+        self.suppressed
     }
 
     pub fn ask(&mut self, question: Question) -> Ask {
@@ -574,13 +579,23 @@ mod tests {
     #[test]
     fn the_checkbox_stops_the_next_question_and_a_new_window_asks_again() {
         let mut c = Confirm::default();
+        assert!(!c.suppressed());
         c.ask(tab(vec![named("cargo", 5)]));
         assert_eq!(c.click(Some(Hit::Suppress)), Outcome::Stay);
+        assert!(
+            !c.suppressed(),
+            "the tick counts once the question is answered"
+        );
         assert_eq!(c.click(Some(Hit::Close)), Outcome::Close(Target::Tab(7)));
+        assert!(
+            c.suppressed(),
+            "every later question is stopped, panel or not"
+        );
         assert_eq!(c.ask(tab(vec![named("cargo", 5)])), Ask::Proceed);
         assert!(c.pending().is_none(), "nothing is drawn when nothing asks");
 
         let mut fresh = Confirm::default();
+        assert!(!fresh.suppressed());
         assert_eq!(fresh.ask(tab(vec![named("cargo", 5)])), Ask::Asked);
     }
 
