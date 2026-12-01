@@ -143,6 +143,10 @@ impl Terminal {
         self.osc.marks().command.as_deref()
     }
 
+    pub fn prompt_seen(&self) -> bool {
+        self.osc.marks().prompted
+    }
+
     fn pump(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             self.pending.push(event);
@@ -461,6 +465,18 @@ mod tests {
         assert_eq!(t.last_exit(), Some(3));
         assert_eq!(t.command_name(), None, "nothing is running any more");
         assert_eq!(t.line_text(0), "abcdefgh");
+    }
+
+    #[test]
+    fn a_prompt_mark_is_what_tells_the_terminal_its_shell_is_ready() {
+        let mut t = term();
+        assert!(!t.prompt_seen());
+        t.feed(b"starting\r\n\x1b]133;C;cmd=profile\x1b\\");
+        assert!(!t.prompt_seen(), "output before the first prompt");
+        t.feed(b"PS C:\\> \x1b]133;A\x07");
+        assert!(t.prompt_seen());
+        t.feed(b"\x1b]133;C;cmd=claude\x1b\\");
+        assert!(t.prompt_seen(), "it never goes back");
     }
 
     #[test]
