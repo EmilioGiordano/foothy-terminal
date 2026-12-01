@@ -92,6 +92,9 @@ fn every_ink_clears_its_floor_over_every_bundled_theme() {
 
 #[test]
 fn every_shell_token_clears_its_floor_over_every_bundled_theme() {
+    // Everything below measures against SHELL_FLOOR, so lowering it would
+    // lower the bar and the evidence together.
+    assert_eq!(SHELL_FLOOR, 4.5, "the shell floor is the text floor");
     let pairs = pairs();
     assert!(
         pairs.len() >= 90,
