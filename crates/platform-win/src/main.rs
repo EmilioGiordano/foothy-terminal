@@ -359,16 +359,19 @@ fn route(suppressed: bool, question: impl FnOnce() -> Option<(modal::Question, b
 enum Panel {
     Idle,
     Draw,
+    Wait,
     Cancel,
 }
 
 /// A question whose panel does not fit is cancelled, never merely hidden: it
-/// would otherwise hold the keyboard with nothing on screen to answer with.
-fn panel(pending: bool, fits: bool) -> Panel {
-    match (pending, fits) {
-        (false, _) => Panel::Idle,
-        (true, true) => Panel::Draw,
-        (true, false) => Panel::Cancel,
+/// would otherwise hold the keyboard with nothing to answer with. A minimised
+/// window fits nothing either, and a cancel there spends a ticked suppress.
+fn panel(pending: bool, shown: bool, fits: bool) -> Panel {
+    match (pending, shown, fits) {
+        (false, _, _) => Panel::Idle,
+        (true, false, _) => Panel::Wait,
+        (true, true, true) => Panel::Draw,
+        (true, true, false) => Panel::Cancel,
     }
 }
 
@@ -1390,6 +1393,7 @@ impl App {
         let pending = self.confirm.pending();
         let state = panel(
             pending.is_some(),
+            self.window_px() != (0, 0),
             pending.is_some_and(|q| self.confirm_box(q).is_some()),
         );
         if state != Panel::Cancel {
@@ -3438,14 +3442,26 @@ mod tests {
 
     #[test]
     fn a_question_the_window_cannot_show_is_cancelled() {
-        assert_eq!(panel(false, false), Panel::Idle);
-        assert_eq!(panel(false, true), Panel::Idle);
-        assert_eq!(panel(true, true), Panel::Draw);
+        assert_eq!(panel(false, true, false), Panel::Idle);
+        assert_eq!(panel(false, true, true), Panel::Idle);
+        assert_eq!(panel(true, true, true), Panel::Draw);
         assert_eq!(
-            panel(true, false),
+            panel(true, true, false),
             Panel::Cancel,
             "a pending question with no panel must release the input"
         );
+    }
+
+    #[test]
+    fn a_minimised_window_keeps_its_question_instead_of_spending_it() {
+        for fits in [false, true] {
+            assert_eq!(
+                panel(true, false, fits),
+                Panel::Wait,
+                "a 0x0 window must show the question again on restore"
+            );
+        }
+        assert_eq!(panel(false, false, false), Panel::Idle);
     }
 
     #[test]
