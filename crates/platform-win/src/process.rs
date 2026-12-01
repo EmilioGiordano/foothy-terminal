@@ -3,15 +3,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 
-/// Walks every process on the machine: call it when the user closes a tab or
-/// the window, never from a timer (docs/02 §3: idle costs 0% CPU).
-pub fn children_of(parents: &[u32]) -> Vec<u32> {
-    let mut out = Vec::new();
-    scan(parents, |entry| out.push(entry.th32ProcessID));
-    out
-}
-
-/// The parents in `parents` that have at least one child, in one walk.
+/// The parents in `parents` that have at least one child, in one walk. It walks
+/// every process on the machine: call it when the user closes a tab or the
+/// window, never from a timer (docs/02 §3: idle costs 0% CPU).
 pub fn busy_among(parents: &[u32]) -> Vec<u32> {
     let mut out = Vec::new();
     scan(parents, |entry| {
@@ -60,35 +54,6 @@ mod tests {
     }
 
     #[test]
-    fn a_spawned_child_is_listed_under_its_parent_and_under_nobody_else() {
-        let me = std::process::id();
-        let mut child = sleeper();
-        let mine = children_of(&[me]);
-        let its_own = children_of(&[child.id()]);
-        let among_several = children_of(&[u32::MAX, me]);
-        let _ = child.kill();
-        let _ = child.wait();
-
-        assert!(
-            mine.contains(&child.id()),
-            "{} is missing from the children of {me}: {mine:?}",
-            child.id()
-        );
-        assert!(
-            !mine.contains(&me),
-            "a process is not its own child: {mine:?}"
-        );
-        assert!(
-            !its_own.contains(&child.id()),
-            "listed under a parent that is not its own: {its_own:?}"
-        );
-        assert!(
-            among_several.contains(&child.id()),
-            "every parent in the list must be looked at: {among_several:?}"
-        );
-    }
-
-    #[test]
     fn a_parent_with_two_children_is_reported_once_and_a_childless_one_never() {
         let me = std::process::id();
         let mut first = sleeper();
@@ -108,20 +73,5 @@ mod tests {
         );
         assert!(alone.is_empty(), "childless parents reported: {alone:?}");
         assert!(nobody.is_empty(), "an empty list must walk nothing");
-    }
-
-    #[test]
-    fn a_child_that_exited_is_no_longer_listed() {
-        let me = std::process::id();
-        let mut child = sleeper();
-        let pid = child.id();
-        assert!(
-            children_of(&[me]).contains(&pid),
-            "the child must be listed while it runs, or its absence proves nothing"
-        );
-        child.kill().expect("kill");
-        child.wait().expect("wait");
-        let after = children_of(&[me]);
-        assert!(!after.contains(&pid), "{pid} is still listed: {after:?}");
     }
 }
