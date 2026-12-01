@@ -383,6 +383,12 @@ fn answer(outcome: modal::Outcome) -> Answer {
     }
 }
 
+/// A poll that changed nothing must not even repaint: it runs once a floor for
+/// as long as the question is open.
+fn poll_answered(outcome: modal::Outcome) -> bool {
+    outcome != modal::Outcome::Stay
+}
+
 #[derive(PartialEq, Eq, Debug)]
 enum Act {
     Nothing,
@@ -1346,9 +1352,9 @@ impl App {
             return;
         }
         self.checked_running = Some(now);
-        match self.confirm.recheck(self.still_running(target)) {
-            modal::Outcome::Stay => {}
-            answered => self.resolve(answered, event_loop),
+        let outcome = self.confirm.recheck(self.still_running(target));
+        if poll_answered(outcome) {
+            self.resolve(outcome, event_loop);
         }
     }
 
@@ -3440,6 +3446,13 @@ mod tests {
                 answer(outcome).repaint,
                 "{outcome:?} must take the panel off the screen"
             );
+        }
+        assert!(
+            !poll_answered(modal::Outcome::Stay),
+            "a poll that changed nothing must leave the screen alone"
+        );
+        for outcome in &outcomes[1..] {
+            assert!(poll_answered(*outcome), "{outcome:?} is an answer");
         }
         assert_eq!(answer(modal::Outcome::Stay).close, None);
         assert_eq!(answer(modal::Outcome::Cancel).close, None);
