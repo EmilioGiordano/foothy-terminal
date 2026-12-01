@@ -328,6 +328,70 @@ fn only_tab(target: modal::Target) -> Option<TabId> {
     }
 }
 
+#[derive(PartialEq, Eq, Debug)]
+enum Route {
+    Proceed,
+    Panel(modal::Question),
+    Dialog(modal::Question),
+}
+
+/// Lazy on purpose: the question walks the process table, and a window told
+/// not to ask must not pay for a snapshot it then throws away.
+fn route(suppressed: bool, question: impl FnOnce() -> Option<(modal::Question, bool)>) -> Route {
+    if suppressed {
+        return Route::Proceed;
+    }
+    match question() {
+        None => Route::Proceed,
+        Some((q, true)) => Route::Panel(q),
+        Some((q, false)) => Route::Dialog(q),
+    }
+}
+
+struct Answer {
+    repaint: bool,
+    close: Option<modal::Target>,
+}
+
+/// Every answer repaints, including one that closed a tab already gone: the
+/// panel would otherwise stay on screen until an unrelated event.
+fn answer(outcome: modal::Outcome) -> Answer {
+    let close = match outcome {
+        modal::Outcome::Stay | modal::Outcome::Cancel => None,
+        modal::Outcome::Close(target) => Some(target),
+    };
+    Answer {
+        repaint: true,
+        close,
+    }
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Act {
+    Nothing,
+    Exit,
+    Switched,
+}
+
+/// No wildcard arm: only the last tab ends the window, and a tab that was
+/// already gone ends nothing.
+fn after_close(outcome: Closed) -> Act {
+    match outcome {
+        Closed::NoSuchTab => Act::Nothing,
+        Closed::LastTab => Act::Exit,
+        Closed::Done => Act::Switched,
+    }
+}
+
+/// Only while a question is open: a command that ends answers it, and the end
+/// of a command is not an event of its own.
+fn next_wake(pending: bool, checked: Option<Instant>, tooltip: Option<Instant>) -> Option<Instant> {
+    let Some(at) = checked.filter(|_| pending) else {
+        return tooltip;
+    };
+    Some(soonest(at + RUNNING_CHECK_FLOOR, tooltip))
+}
+
 fn confirm_key(key: &WKey, mods: Mods) -> Option<modal::Key> {
     Some(match key {
         WKey::Named(NamedKey::Escape) => modal::Key::Esc,
@@ -1214,37 +1278,43 @@ impl App {
     }
 
     fn ask(&mut self, target: modal::Target) -> modal::Ask {
-        let Some(question) = self.question(target) else {
-            return modal::Ask::Proceed;
-        };
-        if self.confirm.suppressed() {
-            return modal::Ask::Proceed;
-        }
-        // A window too small for the panel would dim everything and show no
-        // control at all, so the question goes to a window that can show it.
-        if self.confirm_box(&question).is_none() {
-            let body = question.body().join("\n");
-            if chrome::confirm(self.hwnd as _, question.label(), &body) {
-                return modal::Ask::Proceed;
+        let routed = route(self.confirm.suppressed(), || {
+            let question = self.question(target)?;
+            let fits = self.confirm_box(&question).is_some();
+            Some((question, fits))
+        });
+        match routed {
+            Route::Proceed => modal::Ask::Proceed,
+            // Blocks the event loop until it is answered: only ever from a
+            // close, never from a redraw or a resize.
+            Route::Dialog(question) => {
+                let body = question.body().join("\n");
+                if chrome::confirm(self.hwnd as _, question.label(), &body) {
+                    modal::Ask::Proceed
+                } else {
+                    modal::Ask::Refused
+                }
             }
-            return modal::Ask::Refused;
+            Route::Panel(question) => {
+                let asked = self.confirm.ask(question);
+                if asked == modal::Ask::Asked {
+                    self.checked_running = Some(Instant::now());
+                    self.redraw_soon();
+                }
+                asked
+            }
         }
-        let asked = self.confirm.ask(question);
-        if asked == modal::Ask::Asked {
-            self.checked_running = Some(Instant::now());
-            self.redraw_soon();
-        }
-        asked
     }
 
     fn resolve(&mut self, outcome: modal::Outcome, event_loop: &ActiveEventLoop) {
-        // Any answer takes the panel off the screen, including one that closes
-        // a tab that is already gone.
-        self.redraw_soon();
-        match outcome {
-            modal::Outcome::Stay | modal::Outcome::Cancel => {}
-            modal::Outcome::Close(modal::Target::Window) => event_loop.exit(),
-            modal::Outcome::Close(modal::Target::Tab(id)) => self.close_tab_now(id, event_loop),
+        let Answer { repaint, close } = answer(outcome);
+        if repaint {
+            self.redraw_soon();
+        }
+        match close {
+            None => {}
+            Some(modal::Target::Window) => event_loop.exit(),
+            Some(modal::Target::Tab(id)) => self.close_tab_now(id, event_loop),
         }
     }
 
@@ -1263,16 +1333,6 @@ impl App {
             modal::Outcome::Stay => {}
             answered => self.resolve(answered, event_loop),
         }
-    }
-
-    /// Only while a question is open: a command that ends answers it, and the
-    /// end of a command is not an event of its own.
-    fn confirm_wake(&self) -> Option<Instant> {
-        self.confirm.pending()?;
-        let due = self
-            .checked_running
-            .map_or_else(Instant::now, |at| at + RUNNING_CHECK_FLOOR);
-        Some(due)
     }
 
     fn confirm_box(&self, question: &modal::Question) -> Option<overlay::ConfirmBox> {
@@ -1336,10 +1396,10 @@ impl App {
     }
 
     fn close_tab_now(&mut self, id: TabId, event_loop: &ActiveEventLoop) {
-        match self.tabs.close(&mut self.panes, id) {
-            Closed::NoSuchTab => {}
-            Closed::LastTab => event_loop.exit(),
-            Closed::Done => {
+        match after_close(self.tabs.close(&mut self.panes, id)) {
+            Act::Nothing => {}
+            Act::Exit => event_loop.exit(),
+            Act::Switched => {
                 self.tab_changed();
                 self.save_session();
             }
@@ -2619,10 +2679,11 @@ impl ApplicationHandler for App {
 
         self.recheck_confirm(event_loop);
 
-        let wake = match self.confirm_wake() {
-            Some(due) => Some(soonest(due, self.arm_tooltip())),
-            None => self.arm_tooltip(),
-        };
+        let wake = next_wake(
+            self.confirm.pending().is_some(),
+            self.checked_running,
+            self.arm_tooltip(),
+        );
 
         // A pane in its grace period needs one more visit even if the child has
         // gone quiet, or it would never be reaped.
@@ -3288,6 +3349,106 @@ mod tests {
             Some(DropZone::Bottom)
         );
         assert_eq!(arrow_zone(&WKey::Named(NamedKey::Enter)), None);
+    }
+
+    fn asked() -> modal::Question {
+        modal::Question::new(
+            modal::Target::Tab(7),
+            "foot-terminal",
+            1,
+            vec![modal::Running::default()],
+        )
+        .expect("a question")
+    }
+
+    #[test]
+    fn a_suppressed_window_proceeds_without_walking_the_process_table() {
+        let walks = std::cell::Cell::new(0);
+        let question = || {
+            walks.set(walks.get() + 1);
+            Some((asked(), true))
+        };
+
+        assert_eq!(route(true, question), Route::Proceed);
+        assert_eq!(
+            walks.get(),
+            0,
+            "a window told not to ask must not pay for a snapshot"
+        );
+        assert_eq!(route(false, || None), Route::Proceed, "nothing is running");
+        assert_eq!(route(false, question), Route::Panel(asked()));
+        assert_eq!(
+            route(false, || Some((asked(), false))),
+            Route::Dialog(asked()),
+            "a window too small for the panel asks in a dialog"
+        );
+        assert_eq!(walks.get(), 1, "and a window that asks pays once");
+    }
+
+    #[test]
+    fn every_answer_repaints_and_only_a_close_closes() {
+        let outcomes = [
+            modal::Outcome::Stay,
+            modal::Outcome::Cancel,
+            modal::Outcome::Close(modal::Target::Window),
+            modal::Outcome::Close(modal::Target::Tab(3)),
+        ];
+        for outcome in outcomes {
+            assert!(
+                answer(outcome).repaint,
+                "{outcome:?} must take the panel off the screen"
+            );
+        }
+        assert_eq!(answer(modal::Outcome::Stay).close, None);
+        assert_eq!(answer(modal::Outcome::Cancel).close, None);
+        assert_eq!(
+            answer(modal::Outcome::Close(modal::Target::Window)).close,
+            Some(modal::Target::Window)
+        );
+        assert_eq!(
+            answer(modal::Outcome::Close(modal::Target::Tab(3))).close,
+            Some(modal::Target::Tab(3))
+        );
+    }
+
+    #[test]
+    fn only_the_last_tab_ends_the_window() {
+        assert_eq!(
+            after_close(Closed::NoSuchTab),
+            Act::Nothing,
+            "a tab that was already gone must not end the window"
+        );
+        assert_eq!(after_close(Closed::LastTab), Act::Exit);
+        assert_eq!(after_close(Closed::Done), Act::Switched);
+    }
+
+    #[test]
+    fn an_open_question_wakes_the_loop_one_floor_after_the_last_check() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(5);
+        assert_eq!(
+            next_wake(false, Some(now), None),
+            None,
+            "with no question the loop sleeps until a real event"
+        );
+        assert_eq!(next_wake(false, Some(now), Some(later)), Some(later));
+        assert_eq!(
+            next_wake(true, Some(now), None),
+            Some(now + RUNNING_CHECK_FLOOR),
+            "a finished command must get a turn to answer the question"
+        );
+        assert_eq!(
+            next_wake(true, Some(now), Some(later)),
+            Some(now + RUNNING_CHECK_FLOOR),
+            "the sooner of the two deadlines wins"
+        );
+        assert_eq!(next_wake(true, Some(later), Some(now)), Some(now));
+        assert_eq!(
+            next_wake(true, None, Some(later)),
+            Some(later),
+            "an unchecked question arms nothing of its own: a wake for now would spin"
+        );
+        assert_eq!(next_wake(true, None, None), None);
     }
 
     #[test]
