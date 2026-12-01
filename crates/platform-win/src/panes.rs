@@ -23,7 +23,7 @@ pub const DIVIDER_DRAW: usize = 1;
 
 /// Breathing room on the sides of every pane so text never touches the divider.
 /// Sides only: vertical space is scarce and the header already separates panes.
-pub const PANE_PAD_X: usize = 6;
+pub const PANE_PAD_X: usize = 12;
 
 pub struct Pane {
     pub term: Terminal,
@@ -728,6 +728,10 @@ mod tests {
         let rect = p.rects(AREA)[&0];
         let (header, term) = p.chrome(rect, true);
         assert_eq!(term.x, rect.x as usize + PANE_PAD_X, "left inset");
+        assert!(
+            term.x > rect.x as usize,
+            "with no inset the text touches the divider"
+        );
         assert_eq!(
             term.w,
             rect.w as usize - 2 * PANE_PAD_X,
