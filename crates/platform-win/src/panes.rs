@@ -25,6 +25,10 @@ pub const DIVIDER_DRAW: usize = 1;
 /// Sides only: vertical space is scarce and the header already separates panes.
 pub const PANE_PAD_X: usize = 12;
 
+/// Its own number, not PANE_PAD_X: borrowing that one silently moved the
+/// button and the header label every time the text inset was tuned.
+pub const CLOSE_PAD_X: usize = 6;
+
 pub struct Pane {
     pub term: Terminal,
     pub pty: Option<Pty>,
@@ -520,9 +524,9 @@ impl Panes {
 
     /// The close button sits at the right end of the header, one cell wide.
     pub fn close_button(&self, header: Header) -> (usize, usize, usize, usize) {
-        let w = self.cell_w + PANE_PAD_X;
+        let w = (self.cell_w + CLOSE_PAD_X).min(header.w);
         let x = (header.x + header.w).saturating_sub(w);
-        (x, header.y, w.min(header.w), header.h)
+        (x, header.y, w, header.h)
     }
 
     /// Where the glyph goes so it sits centred in the button rather than pinned
@@ -729,8 +733,8 @@ mod tests {
         let (header, term) = p.chrome(rect, true);
         assert_eq!(term.x, rect.x as usize + PANE_PAD_X, "left inset");
         assert!(
-            term.x > rect.x as usize,
-            "with no inset the text touches the divider"
+            term.x - rect.x as usize >= p.cell_w,
+            "under a character of air the text reads as flush with the edge"
         );
         assert_eq!(
             term.w,
@@ -752,6 +756,12 @@ mod tests {
         assert_eq!(by, header.y);
         assert_eq!(bh, header.h);
         assert!(bw > 0 && bw < header.w, "sensible width: {bw}");
+        assert_eq!(
+            bw,
+            p.cell_w + 6,
+            "the button must not follow the text inset"
+        );
+        assert!(bx >= header.x, "never painted into the pane to its left");
     }
 
     #[test]
