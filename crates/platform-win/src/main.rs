@@ -1409,7 +1409,7 @@ impl App {
     }
 
     fn confirm_event(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) -> bool {
-        if self.cancel_if_unshowable() || self.confirm.pending().is_none() {
+        if self.confirm.pending().is_none() || self.cancel_if_unshowable() {
             return false;
         }
         match event {
@@ -2288,7 +2288,7 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        if self.confirm.pending().is_some() && self.confirm_event(&event, event_loop) {
+        if self.confirm_event(&event, event_loop) {
             return;
         }
         if self.open.is_some() && self.palette_event(&event, event_loop) {
