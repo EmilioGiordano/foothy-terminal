@@ -3542,7 +3542,10 @@ mod tests {
         assert!(!poll_budget_left(None, opened), "no question, no poll");
         assert!(poll_budget_left(Some(opened), opened));
         assert!(
-            poll_budget_left(Some(opened), opened + POLL_BUDGET - Duration::from_millis(1)),
+            poll_budget_left(
+                Some(opened),
+                opened + POLL_BUDGET - Duration::from_millis(1)
+            ),
             "a command that ends just inside the budget still answers the question"
         );
         assert!(
@@ -3550,7 +3553,10 @@ mod tests {
             "the budget is spent at the boundary, not one floor after it"
         );
         assert!(
-            !poll_budget_left(Some(opened), opened + POLL_BUDGET + Duration::from_secs(3600)),
+            !poll_budget_left(
+                Some(opened),
+                opened + POLL_BUDGET + Duration::from_secs(3600)
+            ),
             "a question left open for an hour must cost nothing"
         );
         assert_eq!(
