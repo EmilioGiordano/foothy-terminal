@@ -269,8 +269,6 @@ impl Question {
     }
 }
 
-/// Nothing here reaches the disk: the next window asks again, whatever was
-/// ticked in this one.
 #[derive(Default)]
 pub struct Confirm {
     pending: Option<Question>,
