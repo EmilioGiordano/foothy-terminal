@@ -465,10 +465,12 @@ pub fn confirm(
     p: &ChromeColors,
 ) {
     let (w, h) = win;
-    r.tint_area(buf, w, h, (0, 0, w, h), SCRIM, SCRIM_ALPHA);
+    // The scrim comes after the fit test: a dimmed window with no panel on it
+    // takes the input and shows nothing to answer with.
     let Some(l) = confirm_box(win, r.cell_size(), q) else {
         return;
     };
+    r.tint_area(buf, w, h, (0, 0, w, h), SCRIM, SCRIM_ALPHA);
     let (cw, ch) = l.cell;
     let bg = p.background;
     r.fill_area(buf, w, h, l.panel, bg);
@@ -991,16 +993,26 @@ mod tests {
     }
 
     #[test]
-    fn the_window_is_dimmed_even_where_no_panel_fits() {
+    fn the_window_is_dimmed_only_where_a_panel_fits() {
         let Some(mut r) = renderer() else {
             return;
         };
         let p = crate::frame::TEST_CHROME;
         let q = question(modal::Target::Window);
+        let mut fitted = 0;
+        let mut missed = 0;
         for win in [(1200, 800), (600, 400), (300, 200), (80, 60), (1, 1)] {
-            let mut buf = vec![0x00ff_ffffu32; win.0 * win.1];
+            let blank = vec![0x00ff_ffffu32; win.0 * win.1];
+            let mut buf = blank.clone();
             confirm(&mut r, &mut buf, win, &q, &p);
-            assert_ne!(buf[0], 0x00ff_ffff, "{win:?} was not dimmed");
+            if confirm_box(win, r.cell_size(), &q).is_some() {
+                fitted += 1;
+                assert_ne!(buf[0], 0x00ff_ffff, "{win:?} was not dimmed");
+            } else {
+                missed += 1;
+                assert_eq!(buf, blank, "{win:?} was dimmed with no panel on it");
+            }
         }
+        assert!(fitted > 0 && missed > 0, "both cases must be covered");
     }
 }
