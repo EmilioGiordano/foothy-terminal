@@ -275,6 +275,7 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const CWD_SAVE_FLOOR: Duration = Duration::from_secs(1);
 const TAB_SCROLL_EVERY: Duration = Duration::from_millis(150);
 const RUNNING_CHECK_FLOOR: Duration = Duration::from_millis(150);
+const POLL_BUDGET: Duration = Duration::from_secs(10);
 
 fn is_double_click(last: Option<(Instant, usize)>, now: Instant, row: usize) -> bool {
     last.is_some_and(|(at, on)| on == row && now.duration_since(at) < DOUBLE_CLICK)
@@ -317,6 +318,12 @@ fn cwd_save_due(last: Option<Instant>, now: Instant) -> bool {
 /// the loop far more often than this (docs/02 §3: bounded work per turn).
 fn running_check_due(last: Option<Instant>, now: Instant) -> bool {
     due(last, now, RUNNING_CHECK_FLOOR)
+}
+
+/// The check and the wake that arms it read the same budget: a wake armed past
+/// it would spin, because nothing moves the last check on any more.
+fn poll_budget_left(opened: Option<Instant>, now: Instant) -> bool {
+    opened.is_some_and(|at| now.duration_since(at) < POLL_BUDGET)
 }
 
 /// No wildcard arm: a new target cannot compile without saying whether the
@@ -406,13 +413,20 @@ fn after_close(outcome: Closed) -> Act {
     }
 }
 
-/// Only while a question is open: a command that ends answers it, and the end
-/// of a command is not an event of its own.
-fn next_wake(pending: bool, checked: Option<Instant>, tooltip: Option<Instant>) -> Option<Instant> {
-    let Some(at) = checked.filter(|_| pending) else {
+/// Only while a question is open and its poll has budget left: a command that
+/// ends answers it, and the end of a command is not an event of its own.
+fn next_wake(polling: bool, checked: Option<Instant>, tooltip: Option<Instant>) -> Option<Instant> {
+    let Some(at) = checked.filter(|_| polling) else {
         return tooltip;
     };
     Some(soonest(at + RUNNING_CHECK_FLOOR, tooltip))
+}
+
+fn flow(wake: Option<Instant>) -> ControlFlow {
+    match wake {
+        Some(at) => ControlFlow::WaitUntil(at),
+        None => ControlFlow::Wait,
+    }
 }
 
 fn confirm_key(key: &WKey, mods: Mods) -> Option<modal::Key> {
@@ -620,6 +634,7 @@ struct App {
     files: config::Partial,
     pins: config_file::Pins,
     confirm: modal::Confirm,
+    asked_running: Option<Instant>,
     checked_running: Option<Instant>,
     current_theme: Option<String>,
     state: config_file::State,
@@ -779,6 +794,7 @@ impl App {
             files: loaded.files,
             pins: loaded.pins,
             confirm: modal::Confirm::default(),
+            asked_running: None,
             checked_running: None,
             current_theme,
             state,
@@ -1321,7 +1337,9 @@ impl App {
             Route::Panel(question) => {
                 let asked = self.confirm.ask(question);
                 if asked == modal::Ask::Asked {
-                    self.checked_running = Some(Instant::now());
+                    let now = Instant::now();
+                    self.asked_running = Some(now);
+                    self.checked_running = Some(now);
                     self.redraw_soon();
                 }
                 asked
@@ -1348,7 +1366,9 @@ impl App {
             return;
         };
         let now = Instant::now();
-        if !running_check_due(self.checked_running, now) {
+        if !poll_budget_left(self.asked_running, now)
+            || !running_check_due(self.checked_running, now)
+        {
             return;
         }
         self.checked_running = Some(now);
@@ -2715,11 +2735,9 @@ impl ApplicationHandler for App {
 
         self.recheck_confirm(event_loop);
 
-        let wake = next_wake(
-            self.confirm.pending().is_some(),
-            self.checked_running,
-            self.arm_tooltip(),
-        );
+        let polling = self.confirm.pending().is_some()
+            && poll_budget_left(self.asked_running, Instant::now());
+        let wake = next_wake(polling, self.checked_running, self.arm_tooltip());
 
         // A pane in its grace period needs one more visit even if the child has
         // gone quiet, or it would never be reaped.
@@ -2749,10 +2767,7 @@ impl ApplicationHandler for App {
         // With no blink nothing is scheduled: the loop sleeps until the next real
         // event, which is what keeps idle CPU at zero.
         let Some(period) = self.blink.filter(|_| self.focused) else {
-            event_loop.set_control_flow(match wake {
-                Some(at) => ControlFlow::WaitUntil(at),
-                None => ControlFlow::Wait,
-            });
+            event_loop.set_control_flow(flow(wake));
             return;
         };
 
@@ -3504,6 +3519,31 @@ mod tests {
             "an unchecked question arms nothing of its own: a wake for now would spin"
         );
         assert_eq!(next_wake(true, None, None), None);
+    }
+
+    #[test]
+    fn the_poll_stops_walking_the_table_once_its_budget_is_spent() {
+        let opened = Instant::now();
+        assert!(!poll_budget_left(None, opened), "no question, no poll");
+        assert!(poll_budget_left(Some(opened), opened));
+        assert!(
+            poll_budget_left(Some(opened), opened + POLL_BUDGET - Duration::from_millis(1)),
+            "a command that ends just inside the budget still answers the question"
+        );
+        assert!(
+            !poll_budget_left(Some(opened), opened + POLL_BUDGET),
+            "the budget is spent at the boundary, not one floor after it"
+        );
+        assert!(
+            !poll_budget_left(Some(opened), opened + POLL_BUDGET + Duration::from_secs(3600)),
+            "a question left open for an hour must cost nothing"
+        );
+        assert_eq!(
+            flow(next_wake(false, Some(opened), None)),
+            ControlFlow::Wait,
+            "a spent budget must let the window sleep with the panel still up"
+        );
+        assert_eq!(flow(Some(opened)), ControlFlow::WaitUntil(opened));
     }
 
     #[test]
