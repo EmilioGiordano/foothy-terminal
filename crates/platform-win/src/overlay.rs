@@ -298,7 +298,6 @@ pub fn draw(
 const CONFIRM_COLS: usize = 58;
 const SCRIM: u32 = 0x0000_0000;
 const SCRIM_ALPHA: u8 = 132;
-/// Cells between a button's label and its edge.
 const BUTTON_PAD: usize = 2;
 const RING: usize = 2;
 
