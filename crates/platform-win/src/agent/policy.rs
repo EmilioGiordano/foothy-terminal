@@ -14,9 +14,7 @@ pub struct Saved {
     pub id: Option<String>,
 }
 
-/// `enter` is only ever set for an id we read, never for one we guessed: a
-/// wrong guess the user can see and delete costs a glance, a wrong guess that
-/// runs itself costs a conversation.
+/// `enter` is only ever set for an id we read, never for one we guessed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     pub text: String,
@@ -286,11 +284,11 @@ mod tests {
         );
     }
 
-    /// Verbatim from `~/.claude/sessions/17672.json` on the machine this was
-    /// written on, with the one field that is not ours to care about cut.
+    /// A record claude really wrote, with the fields that are none of our
+    /// business cut and the directory changed.
     fn record() -> String {
         format!(
-            r#"{{"pid":17672,"sessionId":"{ID}","cwd":"C:\\Users\\giord\\x",
+            r#"{{"pid":17672,"sessionId":"{ID}","cwd":"C:\\work\\x",
              "startedAt":1796131022700,"procStart":"134406046201823230",
              "version":"2.1.333","kind":"interactive","entrypoint":"cli",
              "name":"foot-terminal-aa","nameSource":"derived","status":"busy"}}"#

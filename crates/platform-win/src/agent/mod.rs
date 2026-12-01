@@ -21,7 +21,6 @@ struct Restored {
     line: Option<Line>,
 }
 
-/// What a pane knows about the agent it is running or came back for.
 #[derive(Default)]
 pub struct State {
     live: Option<Live>,

@@ -141,8 +141,8 @@ pub struct Panes {
     prompt: Option<String>,
     cwd: Option<PathBuf>,
     host: Option<String>,
-    /// A restored tab types nothing until it is on screen: one agent CLI
-    /// loading a conversation per tab the user looks at, not 128 at once.
+    /// Set while a restored tab is off screen: its panes must not all start an
+    /// agent CLI the moment the window opens.
     held: bool,
 }
 
