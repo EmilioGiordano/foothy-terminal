@@ -22,6 +22,7 @@ pub fn lone(path: &str) -> Tab {
         name: None,
         shape: Shape::Leaf,
         dirs: vec![dir(path)],
+        agents: vec![None],
         focus: 0,
     }
 }
@@ -41,12 +42,14 @@ pub fn three_tabs() -> Session {
                     &[0.25, 0.75],
                 ),
                 dirs: vec![dir(r"D:\my work\ñandú"), None, dir(r"C:\")],
+                agents: vec![None, None, None],
                 focus: 2,
             },
             Tab {
                 name: Some("logs".to_string()),
                 shape: branch(Vertical, vec![Shape::Leaf, Shape::Leaf], &[0.5, 0.5]),
                 dirs: vec![None, dir(r"E:\logs")],
+                agents: vec![None, None],
                 focus: 1,
             },
         ],

@@ -145,13 +145,20 @@ impl Pty {
     }
 
     pub fn detached(writer: Box<dyn Write + Send>) -> (Self, Sender<PtyEvent>) {
+        Self::detached_as(None, writer)
+    }
+
+    pub fn detached_as(
+        pid: Option<u32>,
+        writer: Box<dyn Write + Send>,
+    ) -> (Self, Sender<PtyEvent>) {
         let (tx, rx) = channel();
         let pty = Self {
             master: None,
             writer,
             rx,
             exit: Arc::new(Mutex::new(None)),
-            pid: None,
+            pid,
         };
         (pty, tx)
     }
@@ -299,6 +306,8 @@ mod tests {
         let (mut pty, tx) = Pty::detached(Box::new(sink.clone()));
         assert_eq!(pty.process_id(), None);
         assert!(pty.child_exited().is_none());
+        let (named, _named_tx) = Pty::detached_as(Some(7), Box::new(sink.clone()));
+        assert_eq!(named.process_id(), Some(7));
 
         tx.send(PtyEvent::Output(b"in".to_vec())).unwrap();
         let read = pty.drain(10);

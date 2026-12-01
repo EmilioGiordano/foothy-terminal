@@ -11,6 +11,7 @@ pub(crate) struct Marks {
     pub last_exit: Option<i32>,
     /// Only ever set while [`CommandState::Running`].
     pub command: Option<String>,
+    pub prompted: bool,
 }
 
 const CMD: &[u8] = b"cmd=";
@@ -26,6 +27,7 @@ impl Marks {
             Some(b"A" | b"B") => {
                 self.state = CommandState::Idle;
                 self.command = None;
+                self.prompted = true;
             }
             Some(b"C") => {
                 self.state = CommandState::Running;
@@ -90,6 +92,19 @@ mod tests {
         assert_eq!(after(&["C", "B"]).state, Idle);
         assert_eq!(after(&["C", "D;0", "A", "B", "C"]).state, Running);
         assert_eq!(after(&["C", "C"]).state, Running);
+    }
+
+    #[test]
+    fn only_a_prompt_mark_says_a_prompt_has_been_printed() {
+        assert!(!Marks::default().prompted);
+        assert!(after(&["A"]).prompted);
+        assert!(after(&["B"]).prompted);
+        assert!(!after(&["C"]).prompted, "a command is not a prompt");
+        assert!(!after(&["C;cmd=claude"]).prompted);
+        assert!(!after(&["D;0"]).prompted, "an exit code is not a prompt");
+        assert!(!after(&["E", "P;k=v", ""]).prompted);
+        assert!(after(&["A", "B", "C"]).prompted, "it never goes back");
+        assert!(after(&["C", "D;0", "A"]).prompted);
     }
 
     #[test]
