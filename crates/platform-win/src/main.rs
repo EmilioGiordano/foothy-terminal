@@ -406,8 +406,7 @@ enum Act {
     Switched,
 }
 
-/// No wildcard arm: only the last tab ends the window, and a tab that was
-/// already gone ends nothing.
+/// No wildcard arm: only the last tab ends the window.
 fn after_close(outcome: Closed) -> Act {
     match outcome {
         Closed::NoSuchTab => Act::Nothing,

@@ -313,7 +313,6 @@ impl Confirm {
         self.settle(out)
     }
 
-    /// Taking the question away unanswered counts as a Cancel: nothing closes.
     pub fn cancel(&mut self) {
         self.settle(Outcome::Cancel);
     }
