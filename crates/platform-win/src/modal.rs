@@ -324,11 +324,6 @@ impl Confirm {
         self.settle(out)
     }
 
-    /// Drops the question without performing it: what it named is gone.
-    pub fn forget(&mut self) {
-        self.pending = None;
-    }
-
     fn settle(&mut self, out: Outcome) -> Outcome {
         if out == Outcome::Stay {
             return out;
@@ -626,16 +621,6 @@ mod tests {
         assert_eq!(c.recheck(false), Outcome::Stay);
         assert_eq!(c.key(Key::Enter), Outcome::Stay);
         assert_eq!(c.click(Some(Hit::Close)), Outcome::Stay);
-    }
-
-    #[test]
-    fn a_forgotten_question_closes_nothing() {
-        let mut c = Confirm::default();
-        c.ask(tab(vec![named("cargo", 5)]));
-        c.forget();
-        assert!(c.pending().is_none());
-        assert_eq!(c.key(Key::Enter), Outcome::Stay);
-        assert_eq!(c.recheck(false), Outcome::Stay);
     }
 
     #[test]

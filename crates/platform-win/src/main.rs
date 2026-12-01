@@ -1233,8 +1233,11 @@ impl App {
     }
 
     fn resolve(&mut self, outcome: modal::Outcome, event_loop: &ActiveEventLoop) {
+        // Any answer takes the panel off the screen, including one that closes
+        // a tab that is already gone.
+        self.redraw_soon();
         match outcome {
-            modal::Outcome::Stay | modal::Outcome::Cancel => self.redraw_soon(),
+            modal::Outcome::Stay | modal::Outcome::Cancel => {}
             modal::Outcome::Close(modal::Target::Window) => event_loop.exit(),
             modal::Outcome::Close(modal::Target::Tab(id)) => self.close_tab_now(id, event_loop),
         }
@@ -1246,15 +1249,6 @@ impl App {
         let Some(target) = self.confirm.pending().map(modal::Question::target) else {
             return;
         };
-        // `Tabs::close` answers false for a tab it does not hold as well as for
-        // the last one, and the last one exits the window.
-        if let modal::Target::Tab(id) = target
-            && self.tabs.index_of(id).is_none()
-        {
-            self.confirm.forget();
-            self.redraw_soon();
-            return;
-        }
         let now = Instant::now();
         if !running_check_due(self.checked_running, now) {
             return;
@@ -1318,9 +1312,6 @@ impl App {
     }
 
     fn close_tab_now(&mut self, id: TabId, event_loop: &ActiveEventLoop) {
-        if self.tabs.index_of(id).is_none() {
-            return;
-        }
         match self.tabs.close(&mut self.panes, id) {
             Closed::NoSuchTab => {}
             Closed::LastTab => event_loop.exit(),
