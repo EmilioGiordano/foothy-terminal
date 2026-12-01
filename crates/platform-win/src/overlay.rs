@@ -355,7 +355,7 @@ pub fn confirm_box(win: (usize, usize), cell: (usize, usize), q: &Question) -> O
         return None;
     }
 
-    let (pad_x, pad_y) = (cw, ch);
+    let (pad_x, pad_y) = (2 * cw, ch);
     let btn_h = ch + 2 * (ch / 4).max(2);
     let fixed = 2 * pad_y + 5 * ch + btn_h;
     let room = h.checked_sub(fixed)? / ch;
