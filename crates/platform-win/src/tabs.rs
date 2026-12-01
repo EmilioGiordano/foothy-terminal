@@ -8,7 +8,7 @@ use layout::Rect;
 use layout::icon::{self, Icon, Place};
 use layout::tabs::{Strip, TabId};
 
-use crate::panes::Panes;
+use crate::panes::{Panes, Shell};
 use crate::session::{self, Session};
 use crate::sidebar::Item;
 
@@ -145,20 +145,6 @@ pub fn new_tab_dir(
             )),
         )
     }
-}
-
-pub fn close_message(title: &str) -> String {
-    format!("\"{title}\" still has a command running. Closing the tab ends it.\n\nClose it anyway?")
-}
-
-pub fn close_window_message(panes: usize, tabs: usize) -> String {
-    let running = match (panes, tabs) {
-        (1, _) => "1 pane is still running a command".to_string(),
-        (panes, 1) => format!("{panes} panes are still running commands"),
-        (panes, tabs) => format!("{panes} panes in {tabs} tabs are still running commands"),
-    };
-    let ends = if panes == 1 { "it" } else { "them" };
-    format!("{running}. Closing the window ends {ends}.\n\nClose anyway?")
 }
 
 pub struct Pumped {
@@ -499,13 +485,13 @@ impl Tabs {
         }
     }
 
-    pub fn shell_pids(&self, active: &Panes, id: TabId) -> Vec<u32> {
+    pub fn shells(&self, active: &Panes, id: TabId) -> Vec<Shell> {
         if id == self.strip.active() {
-            active.shell_pids()
+            active.shells()
         } else {
             self.background
                 .get(&id)
-                .map(Panes::shell_pids)
+                .map(Panes::shells)
                 .unwrap_or_default()
         }
     }
@@ -533,6 +519,7 @@ mod tests {
             term: Terminal::with_cursor(TermSize::new(20, 5), CursorShape::Beam),
             pty: None,
             ending: None,
+            started: None,
             number: 1,
             title: tag.to_string(),
             cwd: Some(dir(tag)),
@@ -1022,16 +1009,16 @@ mod tests {
         let mut tabs = Tabs::new(None);
         let first = tabs.active();
         let mut active = shell(&["/D", "/K"]);
-        let hidden_pid = active.shell_pids();
+        let hidden = active.shells();
         let second = tabs.add(&mut active, shell(&["/D", "/K"]));
-        let shown_pid = active.shell_pids();
+        let shown = active.shells();
 
-        assert_eq!(hidden_pid.len(), 1);
-        assert_eq!(shown_pid.len(), 1);
-        assert_ne!(hidden_pid, shown_pid);
-        assert_eq!(tabs.shell_pids(&active, first), hidden_pid);
-        assert_eq!(tabs.shell_pids(&active, second), shown_pid);
-        assert_eq!(tabs.shell_pids(&active, 99), Vec::<u32>::new());
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(shown.len(), 1);
+        assert_ne!(hidden, shown);
+        assert_eq!(tabs.shells(&active, first), hidden);
+        assert_eq!(tabs.shells(&active, second), shown);
+        assert_eq!(tabs.shells(&active, 99), Vec::new());
     }
 
     #[test]
@@ -1565,35 +1552,6 @@ mod tests {
         assert!(note.is_some());
     }
 
-    #[test]
-    fn the_question_names_the_tab_and_what_closing_does() {
-        assert_eq!(
-            close_message("foothy"),
-            "\"foothy\" still has a command running. Closing the tab ends it.\n\nClose it anyway?"
-        );
-    }
-
-    #[test]
-    fn the_window_question_counts_what_closing_would_end() {
-        assert_eq!(
-            close_window_message(1, 1),
-            "1 pane is still running a command. Closing the window ends it.\n\nClose anyway?"
-        );
-        assert_eq!(
-            close_window_message(3, 1),
-            "3 panes are still running commands. Closing the window ends them.\n\nClose anyway?"
-        );
-        assert_eq!(
-            close_window_message(4, 2),
-            "4 panes in 2 tabs are still running commands. Closing the window ends them.\n\nClose anyway?"
-        );
-        assert_eq!(
-            close_window_message(1, 3),
-            "1 pane is still running a command. Closing the window ends it.\n\nClose anyway?",
-            "one pane names no tab count, whatever the tab it sits in"
-        );
-    }
-
     fn names(session: &Session) -> Vec<&str> {
         session
             .tabs
@@ -1818,12 +1776,7 @@ mod tests {
         assert_eq!(restored.snapshot(&front), saved);
         assert_eq!(titles(&mut restored, &front), ["notes", "left"]);
         assert_eq!(front.len(), 1);
-        assert_eq!(
-            restored
-                .shell_pids(&front, restored.id_at(1).unwrap())
-                .len(),
-            2
-        );
+        assert_eq!(restored.shells(&front, restored.id_at(1).unwrap()).len(), 2);
 
         drop((restored, front));
         let _ = std::fs::remove_dir_all(&root);
