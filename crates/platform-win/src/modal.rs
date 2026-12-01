@@ -182,8 +182,6 @@ impl Question {
         self.suppress
     }
 
-    /// The first line is the sentence; the rest are the command names, which
-    /// are only listed when one sentence cannot name them.
     pub fn body(&self) -> Vec<String> {
         let mut out = vec![format!("{} {}", self.subject(), self.ending())];
         if self.running.len() > 1 {
