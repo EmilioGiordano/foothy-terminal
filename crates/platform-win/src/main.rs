@@ -1161,9 +1161,7 @@ impl App {
         }
     }
 
-    /// Per tab, the panes with a command running, by the same rule the native
-    /// dialog used: a live shell with a child of its own. One walk of the
-    /// process table serves every tab.
+    /// A pane counts as running when its shell has a child of its own.
     fn running_tabs(&self, only: Option<TabId>) -> Vec<(TabId, Vec<panes::Shell>)> {
         let per_tab: Vec<(TabId, Vec<panes::Shell>)> = (0..self.tabs.len())
             .filter_map(|index| self.tabs.id_at(index))
