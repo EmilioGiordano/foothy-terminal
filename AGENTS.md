@@ -231,7 +231,7 @@ Three consequences worth knowing:
 - **Writing Rust escape literals through a shell heredoc mangles them.** `\x1b` and `\r\n` arrive as raw control bytes. Use the Write/Edit tools for anything containing escapes.
 - **A running `foot-win.exe` holds the binary.** Linking then fails with `os error 5`. Report it; never kill a process Emilio may own.
 - **Grid indexing must account for `display_offset`**, or it is correct until the user scrolls. A wide character owns two cells and the second is a spacer, not a character.
-- **`config::Config::default()` is not what the app runs with.** `platform-win/src/config_file.rs` supplies its own bottom layer — `FONT_PX`, `PAD`, `BG` and the rest — exactly so a user with no `foothy.ini` sees those and not `config`'s own defaults. Changing a default in `config` changes nothing a user can see; change the one in `config_file.rs`. The suite does not catch it: `App::new` is where `set_padding` is called, and no test builds an `App`.
+- **`config::Config::default()` is not the whole story.** `platform-win/src/config_file.rs::defaults()` re-supplies five fields as its own bottom layer — foreground, background, `font-size`, `pad`, `alpha` — so for those, changing `config`'s default changes nothing a user sees. Every other field still falls back to `Config::default()`. Check which list yours is in before concluding either way; the suite answers neither, because `set_padding` lives in `App::new` and no test builds an `App`.
 - **The space around a pane's text is `PANE_PAD_X`, not `pad`.** `pad` is foot's, and `render::grid_size` subtracts it from **both** axes, so raising it costs a text row. `PANE_PAD_X` is horizontal only, on purpose — vertical space is scarce and the header already separates panes.
 
 ## Reference docs
