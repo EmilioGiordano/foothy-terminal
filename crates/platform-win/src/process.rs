@@ -3,9 +3,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 
-/// The parents in `parents` that have at least one child, in one walk. It walks
-/// every process on the machine: call it when the user closes a tab or the
-/// window, never from a timer (docs/02 §3: idle costs 0% CPU).
+/// Walks every process on the machine: only on a close and while the question
+/// it raised is open, never on an idle turn (docs/02 §3: idle costs 0% CPU).
 pub fn busy_among(parents: &[u32]) -> Vec<u32> {
     let mut out = Vec::new();
     scan(parents, |entry| {
