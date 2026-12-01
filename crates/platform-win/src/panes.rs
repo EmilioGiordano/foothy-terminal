@@ -1506,7 +1506,10 @@ mod tests {
         let made = plan(&tab, None, |_| true).expect("a plan");
         let ids = made.tree.panes();
         assert_eq!(made.dirs.len(), 3);
-        assert_eq!(made.agents, tab.agents, "in leaf order, like the directories");
+        assert_eq!(
+            made.agents, tab.agents,
+            "in leaf order, like the directories"
+        );
 
         tab.agents.clear();
         let bare = plan(&tab, None, |_| true).expect("a plan");
@@ -1524,9 +1527,7 @@ mod tests {
         tab.agents = vec![running(agent::Agent::Claude, Some(ID)), None];
         let made = plan(&tab, None, |_| true).expect("a plan");
         let template = Panes::new(19, 10);
-        let p = template.restore_with(made, None, AREA, cells, None, |_| {
-            cmd(&["/D", "/C", "rem"])
-        });
+        let p = template.restore_with(made, None, AREA, cells, None, |_| cmd(&["/D", "/C", "rem"]));
         let ids = p.tree.panes();
 
         assert_eq!(
@@ -1583,7 +1584,11 @@ mod tests {
 
         wire.say(b"\x1b]133;A\x1b\\");
         p.pump(Instant::now());
-        assert_eq!(wire.written.taken(), b"", "a line is typed once and once only");
+        assert_eq!(
+            wire.written.taken(),
+            b"",
+            "a line is typed once and once only"
+        );
     }
 
     #[test]
