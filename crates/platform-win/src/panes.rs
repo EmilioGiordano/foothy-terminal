@@ -708,8 +708,12 @@ pub(crate) mod fake {
     }
 
     pub fn wired(number: usize) -> (Pane, Wire) {
+        wired_under(number, None)
+    }
+
+    pub fn wired_under(number: usize, shell: Option<u32>) -> (Pane, Wire) {
         let written = Sink::default();
-        let (pty, tx) = Pty::detached(Box::new(written.clone()));
+        let (pty, tx) = Pty::detached_as(shell, Box::new(written.clone()));
         let mut pane = bare(number);
         pane.pty = Some(pty);
         (pane, Wire { tx, written })
@@ -718,7 +722,7 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{bare, report, wired};
+    use super::fake::{bare, report, wired, wired_under};
     use super::*;
     use layout::{Orientation, Shape};
 
@@ -1535,6 +1539,10 @@ mod tests {
             running(agent::Agent::Claude, Some(ID))
         );
         assert_eq!(p.panes[&ids[1]].agent.saved(), None);
+        assert!(
+            p.held,
+            "a restored tab must type nothing before it is shown"
+        );
         assert_eq!(
             p.snapshot(None).agents,
             [running(agent::Agent::Claude, Some(ID)), None],
@@ -1629,6 +1637,31 @@ mod tests {
             p.snapshot(None).agents,
             [None, None],
             "an agent that exited must not be resumed on the next launch"
+        );
+    }
+
+    #[test]
+    fn a_pane_saves_the_session_of_the_claude_running_under_its_own_shell() {
+        let dir = agent::fixture::scratch("pane");
+        let mut child = agent::fixture::sleeper();
+        agent::fixture::registered(&dir, child.id(), ID);
+
+        let mut p = Panes::new(19, 10);
+        let (mut pane, wire) = wired_under(1, Some(std::process::id()));
+        pane.agent.sessions_in(dir.clone());
+        p.panes.insert(0, pane);
+
+        wire.say(b"\x1b]133;C;cmd=claude\x1b\\");
+        p.pump(Instant::now());
+        let agents = p.snapshot(None).agents;
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            agents,
+            [running(agent::Agent::Claude, Some(ID))],
+            "the pane's own shell pid is what the session is looked up under"
         );
     }
 
