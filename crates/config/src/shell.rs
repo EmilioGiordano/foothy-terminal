@@ -22,8 +22,9 @@ pub const SHELL_TOKENS: [(&str, usize); 14] = [
 
 pub const SHELL_FLOOR: f64 = TEXT_FLOOR;
 
-/// Continues the chip's block, which ends at `SENTINEL_BRANCH_ICON`.
-const FIRST: u32 = 0x0001_02f5;
+/// Below the chip's block so all 14 stay in one vivid-blue byte: carried
+/// past it they reach rgb(1,3,x), which image renderers print as shadow.
+const FIRST: u32 = 0x0001_02e2;
 
 pub const SHELL_SENTINELS: [(&str, u32); SHELL_TOKENS.len()] = sentinels();
 
@@ -37,7 +38,6 @@ const fn sentinels() -> [(&'static str, u32); SHELL_TOKENS.len()] {
     out
 }
 
-/// A slot that already clears the floor resolves to its own colour.
 pub fn shell_aliases(colors: &Colors) -> [(u32, u32); SHELL_TOKENS.len()] {
     let on = [colors.background];
     let toward = strong(colors, &on);
@@ -183,6 +183,10 @@ mod tests {
             assert!(
                 !crate::default_palette().contains(&s),
                 "{key} {s:#08x} is a default palette entry"
+            );
+            assert!(
+                !channels.iter().all(|c| *c < 16),
+                "{key} {s:#08x} is a shadow an image renderer prints"
             );
         }
     }
