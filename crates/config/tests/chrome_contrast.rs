@@ -10,8 +10,8 @@ mod common;
 
 use common::{contrast, painted, shipped};
 use config::{
-    ChromeColors, Colors, Partial, PartialColors, SHELL_FLOOR, SHELL_TOKENS, Settings, Variant,
-    bundled, bundled_names, chrome_colors, parse_theme, shell_inks,
+    ChromeColors, Colors, Partial, PartialColors, SHELL_FLOOR, SHELL_SENTINELS, SHELL_TOKENS,
+    Settings, Variant, bundled, bundled_names, chrome_colors, parse_theme, shell_aliases,
 };
 
 /// One entry per non-empty colour section, with `initial-color-theme` cleared:
@@ -106,40 +106,33 @@ fn every_shell_token_clears_its_floor_over_every_bundled_theme() {
     let mut untouched = 0usize;
     let mut worst = (f64::INFINITY, String::new());
     for (name, colors) in &pairs {
-        let inks = shell_inks(colors);
+        let table = shell_aliases(colors);
         let mut shown = String::new();
-        for (key, ink) in &inks {
-            let ratio = contrast(*ink, colors.background);
+        for (i, (key, slot)) in SHELL_TOKENS.iter().enumerate() {
+            let (sentinel, ink) = table[i];
+            assert_eq!(
+                sentinel, SHELL_SENTINELS[i].1,
+                "{name}: {key} is misaliased"
+            );
+            let ratio = contrast(ink, colors.background);
             assert!(
                 ratio >= SHELL_FLOOR,
-                "{name}: {key} raised to {ink:06x} is {ratio:.2}:1, under {SHELL_FLOOR}:1"
+                "{name}: {key} resolved to {ink:06x} is {ratio:.2}:1, under {SHELL_FLOOR}:1"
             );
-            let slot = SHELL_TOKENS
-                .iter()
-                .find(|(k, _)| k == key)
-                .expect("a key")
-                .1;
-            let was = contrast(colors.palette[slot], colors.background);
-            shown += &format!(" {key} {was:.2}->{ratio:.2}");
+            let own = colors.palette[*slot];
+            let was = contrast(own, colors.background);
+            if ink == own {
+                untouched += 1;
+            } else {
+                raised += 1;
+                shown += &format!(" {key} {was:.2}->{ratio:.2}");
+                if was < worst.0 {
+                    worst = (was, format!("{name} {key} {own:06x}"));
+                }
+            }
         }
         if !shown.is_empty() {
             println!("  {name:<34}{shown}");
-        }
-        for (key, slot) in SHELL_TOKENS {
-            let default = colors.palette[slot];
-            let ratio = contrast(default, colors.background);
-            if inks.iter().any(|(k, _)| *k == key) {
-                raised += 1;
-                if ratio < worst.0 {
-                    worst = (ratio, format!("{name} {key} {default:06x}"));
-                }
-            } else {
-                untouched += 1;
-                assert!(
-                    ratio >= SHELL_FLOOR,
-                    "{name}: {key} left at {default:06x}, {ratio:.2}:1, under {SHELL_FLOOR}:1"
-                );
-            }
         }
     }
     println!(

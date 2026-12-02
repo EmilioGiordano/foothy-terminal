@@ -12,7 +12,7 @@ pub use chip::{
 };
 pub use chrome::{ChromeColors, ChromeOverrides, chrome_colors};
 pub use ini::{Problem, parse};
-pub use shell::{SHELL_FLOOR, SHELL_TOKENS, shell_inks};
+pub use shell::{SHELL_FLOOR, SHELL_SENTINELS, SHELL_TOKENS, shell_aliases};
 pub use theme::{bundled, bundled_names};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
