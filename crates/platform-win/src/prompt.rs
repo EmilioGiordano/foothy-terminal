@@ -859,11 +859,8 @@ mod tests {
         s.wait("the shell to exit", |s| s.pty.child_exited().is_some());
     }
 
-    /// One line per token, `<tag>-<key>=<the SGR PSReadLine holds>`.
-    ///
     /// `Default` is the only `-Colors` key whose property is not `<key>Color`:
-    /// `Get-PSReadLineOption` spells it `DefaultTokenColor`. Substring(1) drops
-    /// the escape, which printed whole would be acted on.
+    /// `Get-PSReadLineOption` spells it `DefaultTokenColor`.
     fn readback(tag: &str) -> String {
         let keys: Vec<&str> = config::SHELL_TOKENS.iter().map(|(k, _)| *k).collect();
         format!(

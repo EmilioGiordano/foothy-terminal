@@ -73,8 +73,7 @@ fn prompt_command_in(
     Some(prompt::encoded_command(&prompt::bootstrap(&path)))
 }
 
-/// Both the chip and the shell tokens go out as sentinels, so a theme change
-/// repaints what is already on screen instead of only what is printed next.
+/// One table: a sentinel the prompt prints and this misses paints near-black.
 fn color_aliases(cfg: &config::Config) -> Vec<(u32, u32)> {
     config::chip_aliases(&cfg.colors, cfg.prompt_style)
         .into_iter()
