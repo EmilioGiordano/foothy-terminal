@@ -47,7 +47,7 @@ pub struct ChromeColors {
     pub header_text_idle: u32,
 }
 
-const TEXT_FLOOR: f64 = 4.5;
+pub(crate) const TEXT_FLOOR: f64 = 4.5;
 const MARK_FLOOR: f64 = 3.0;
 const STEPS: u32 = 32;
 
@@ -71,7 +71,7 @@ fn luminance(color: u32) -> f64 {
     0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
 }
 
-fn contrast(a: u32, b: u32) -> f64 {
+pub(crate) fn contrast(a: u32, b: u32) -> f64 {
     let (a, b) = (luminance(a), luminance(b));
     let (hi, lo) = if a > b { (a, b) } else { (b, a) };
     (hi + 0.05) / (lo + 0.05)
@@ -98,7 +98,7 @@ fn strongest(inks: &[u32], on: &[u32]) -> u32 {
     best
 }
 
-fn strong(colors: &Colors, on: &[u32]) -> u32 {
+pub(crate) fn strong(colors: &Colors, on: &[u32]) -> u32 {
     let own = strongest(
         &[colors.foreground, colors.palette[15], colors.palette[0]],
         on,
@@ -110,7 +110,7 @@ fn strong(colors: &Colors, on: &[u32]) -> u32 {
     }
 }
 
-fn readable(ink: u32, on: &[u32], floor: f64, toward: u32) -> u32 {
+pub(crate) fn readable(ink: u32, on: &[u32], floor: f64, toward: u32) -> u32 {
     if worst(ink, on) >= floor {
         return ink;
     }

@@ -73,6 +73,14 @@ fn prompt_command_in(
     Some(prompt::encoded_command(&prompt::bootstrap(&path)))
 }
 
+/// One table: a sentinel the prompt prints and this misses paints near-black.
+fn color_aliases(cfg: &config::Config) -> Vec<(u32, u32)> {
+    config::chip_aliases(&cfg.colors, cfg.prompt_style)
+        .into_iter()
+        .chain(config::shell_aliases(&cfg.colors))
+        .collect()
+}
+
 fn chip_values(cfg: &config::Config, renderer: &Renderer) -> Option<String> {
     if !cfg.prompt {
         return None;
@@ -578,7 +586,7 @@ impl App {
         let mut renderer = build_renderer(cfg.font.as_deref(), cfg.font_size, &cfg.colors.palette)?;
         renderer.set_padding(cfg.pad as usize);
         renderer.set_colors(cfg.colors.foreground, cfg.colors.background);
-        renderer.set_color_aliases(&config::chip_aliases(&cfg.colors, cfg.prompt_style));
+        renderer.set_color_aliases(&color_aliases(&cfg));
         let header_h = renderer.header_height();
         let cell_w = renderer.cell_size().0;
         let pick = |candidates: &[char], fallback: char| {
@@ -1362,9 +1370,8 @@ impl App {
         self.renderer
             .set_colors(cfg.colors.foreground, cfg.colors.background);
         self.renderer.set_palette(&cfg.colors.palette);
-        // Without this the chip paints its sentinels raw.
-        self.renderer
-            .set_color_aliases(&config::chip_aliases(&cfg.colors, cfg.prompt_style));
+        // Without this the chip and the shell tokens paint their sentinels raw.
+        self.renderer.set_color_aliases(&color_aliases(cfg));
         if self.hwnd != 0 {
             chrome::set_dark_titlebar(self.hwnd as _, cfg.variant == config::Variant::Dark);
         }
@@ -3135,6 +3142,26 @@ mod tests {
         assert_eq!(arrow_direction(&WKey::Named(NamedKey::Enter)), None);
     }
     #[test]
+    fn the_alias_table_resolves_every_sentinel_the_prompt_prints() {
+        // A sentinel with no alias paints raw: a near-black the renderer takes
+        // at face value.
+        let cfg = config::Config::default();
+        let table = color_aliases(&cfg);
+        for sentinel in config::SENTINELS {
+            assert!(
+                table.iter().any(|(from, _)| *from == sentinel),
+                "{sentinel:#08x} has no alias"
+            );
+        }
+        for (key, sentinel) in config::SHELL_SENTINELS {
+            assert!(
+                table.iter().any(|(from, _)| *from == sentinel),
+                "{key} {sentinel:#08x} has no alias"
+            );
+        }
+    }
+
+    #[test]
     fn the_prompt_writes_the_script_the_command_line_points_at() {
         let dir = std::env::temp_dir().join(format!("foothy-test-wiring-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3182,7 +3209,11 @@ mod tests {
             ..Default::default()
         };
         let unused = std::env::temp_dir().join("foothy-test-prompt-off");
-        assert_eq!(prompt_command_in(&off, |_| false, &unused), None);
+        assert_eq!(
+            prompt_command_in(&off, |_| false, &unused),
+            None,
+            "prompt=off must reach the shell with no script, so no token colours either"
+        );
         assert!(!unused.exists(), "prompt=off must not write a script");
     }
 }

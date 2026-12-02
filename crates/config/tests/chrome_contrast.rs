@@ -10,8 +10,8 @@ mod common;
 
 use common::{contrast, painted, shipped};
 use config::{
-    ChromeColors, Colors, Partial, PartialColors, Settings, Variant, bundled, bundled_names,
-    chrome_colors, parse_theme,
+    ChromeColors, Colors, Partial, PartialColors, SHELL_FLOOR, SHELL_SENTINELS, SHELL_TOKENS,
+    Settings, Variant, bundled, bundled_names, chrome_colors, parse_theme, shell_aliases,
 };
 
 /// One entry per non-empty colour section, with `initial-color-theme` cleared:
@@ -88,6 +88,59 @@ fn every_ink_clears_its_floor_over_every_bundled_theme() {
         }
     }
     println!();
+}
+
+#[test]
+fn every_shell_token_clears_its_floor_over_every_bundled_theme() {
+    // Everything below measures against SHELL_FLOOR, so lowering it would
+    // lower the bar and the evidence together.
+    assert_eq!(SHELL_FLOOR, 4.5, "the shell floor is the text floor");
+    let pairs = pairs();
+    assert!(
+        pairs.len() >= 90,
+        "only {} theme variants swept: the sweep proves little if the catalogue shrank",
+        pairs.len()
+    );
+    println!();
+    let mut raised = 0usize;
+    let mut untouched = 0usize;
+    let mut worst = (f64::INFINITY, String::new());
+    for (name, colors) in &pairs {
+        let table = shell_aliases(colors);
+        let mut shown = String::new();
+        for (i, (key, slot)) in SHELL_TOKENS.iter().enumerate() {
+            let (sentinel, ink) = table[i];
+            assert_eq!(
+                sentinel, SHELL_SENTINELS[i].1,
+                "{name}: {key} is misaliased"
+            );
+            let ratio = contrast(ink, colors.background);
+            assert!(
+                ratio >= SHELL_FLOOR,
+                "{name}: {key} resolved to {ink:06x} is {ratio:.2}:1, under {SHELL_FLOOR}:1"
+            );
+            let own = colors.palette[*slot];
+            let was = contrast(own, colors.background);
+            if ink == own {
+                untouched += 1;
+            } else {
+                raised += 1;
+                shown += &format!(" {key} {was:.2}->{ratio:.2}");
+                if was < worst.0 {
+                    worst = (was, format!("{name} {key} {own:06x}"));
+                }
+            }
+        }
+        if !shown.is_empty() {
+            println!("  {name:<34}{shown}");
+        }
+    }
+    println!(
+        "  {raised} of {} token inks raised, {untouched} already readable; worst was {} at {:.2}:1\n",
+        raised + untouched,
+        worst.1,
+        worst.0
+    );
 }
 
 #[test]
