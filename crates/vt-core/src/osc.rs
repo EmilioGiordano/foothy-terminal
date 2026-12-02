@@ -132,7 +132,7 @@ pub(crate) fn is_format(c: char) -> bool {
 }
 
 fn windows_path(path: &str) -> Option<PathBuf> {
-    // Bidi overrides would reorder the tab name inside the native close dialog.
+    // A bidi override in a path reorders the name of whatever draws it.
     if path.chars().any(|c| c.is_control() || is_format(c)) {
         return None;
     }

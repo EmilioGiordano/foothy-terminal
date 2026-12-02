@@ -196,6 +196,15 @@ acumule por pane sin techo (scrollback, historial de comandos, "blocks", metadat
 degrada el rendimiento monótonamente con el tiempo de sesión. **Todo estado por
 pane necesita un límite superior definido, y hay que medir su coste.**
 
+La regla 10 tiene hoy una excepción **acotada, no resuelta**. Mientras el modal de
+confirmación está en pantalla, el bucle despierta cada 150 ms y recorre la tabla de
+procesos para saber si el comando que motivó la pregunta ya terminó — 4,5 ms por
+recorrido, unos 30 ms de CPU por segundo. Ese sondeo tiene un presupuesto de 10
+segundos (`POLL_BUDGET`): cuesta ~300 ms una vez por pregunta en lugar de correr sin
+final, y al agotarse la ventana vuelve a dormir con el panel todavía dibujado. Sigue
+siendo sondeo. La solución que la regla pide es esperar el handle del proceso hijo en
+el hilo del PTY y despertar el bucle como evento; está pendiente.
+
 ---
 
 ## 4. GPU o CPU: decidir a conciencia

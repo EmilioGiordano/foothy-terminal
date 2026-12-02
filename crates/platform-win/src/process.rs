@@ -3,15 +3,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 
-/// Walks every process on the machine: call it when the user closes a tab or
-/// the window, never from a timer (docs/02 §3: idle costs 0% CPU).
-pub fn children_of(parents: &[u32]) -> Vec<u32> {
-    let mut out = Vec::new();
-    scan(parents, |entry| out.push(entry.th32ProcessID));
-    out
-}
-
-/// The parents in `parents` that have at least one child, in one walk.
+/// Walks every process on the machine: only on a close and while the question
+/// it raised is open, never on an idle turn (docs/02 §3: idle costs 0% CPU).
 pub fn busy_among(parents: &[u32]) -> Vec<u32> {
     let mut out = Vec::new();
     scan(parents, |entry| {
@@ -47,7 +40,25 @@ fn scan(parents: &[u32], mut matched: impl FnMut(&PROCESSENTRY32W)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    fn children_of(parent: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        scan(&[parent], |entry| out.push(entry.th32ProcessID));
+        out
+    }
+
+    fn kill(pid: u32) {
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        assert!(!handle.is_null(), "no handle on {pid}");
+        unsafe {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
 
     fn sleeper() -> std::process::Child {
         Command::new("ping.exe")
@@ -57,35 +68,6 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn ping.exe")
-    }
-
-    #[test]
-    fn a_spawned_child_is_listed_under_its_parent_and_under_nobody_else() {
-        let me = std::process::id();
-        let mut child = sleeper();
-        let mine = children_of(&[me]);
-        let its_own = children_of(&[child.id()]);
-        let among_several = children_of(&[u32::MAX, me]);
-        let _ = child.kill();
-        let _ = child.wait();
-
-        assert!(
-            mine.contains(&child.id()),
-            "{} is missing from the children of {me}: {mine:?}",
-            child.id()
-        );
-        assert!(
-            !mine.contains(&me),
-            "a process is not its own child: {mine:?}"
-        );
-        assert!(
-            !its_own.contains(&child.id()),
-            "listed under a parent that is not its own: {its_own:?}"
-        );
-        assert!(
-            among_several.contains(&child.id()),
-            "every parent in the list must be looked at: {among_several:?}"
-        );
     }
 
     #[test]
@@ -111,17 +93,42 @@ mod tests {
     }
 
     #[test]
-    fn a_child_that_exited_is_no_longer_listed() {
-        let me = std::process::id();
-        let mut child = sleeper();
-        let pid = child.id();
-        assert!(
-            children_of(&[me]).contains(&pid),
-            "the child must be listed while it runs, or its absence proves nothing"
-        );
-        child.kill().expect("kill");
-        child.wait().expect("wait");
-        let after = children_of(&[me]);
-        assert!(!after.contains(&pid), "{pid} is still listed: {after:?}");
+    fn a_child_that_exits_stops_naming_its_parent() {
+        // Not this process as the parent: other tests spawn shells of their
+        // own under it, and their children would answer for ours.
+        let mut shell = Command::new("cmd.exe")
+            .args(["/d", "/q", "/k"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd.exe");
+        let pid = shell.id();
+        let mut stdin = shell.stdin.take().expect("a pipe to cmd.exe");
+        writeln!(stdin, "ping.exe -n 60 127.0.0.1").expect("write to cmd.exe");
+
+        let wait_until = |busy: bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while busy_among(&[pid]).contains(&pid) != busy {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {pid} to be {}",
+                    if busy { "busy" } else { "idle" }
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_until(true);
+        let kids = children_of(pid);
+        assert!(!kids.is_empty(), "the grandchild must be in the snapshot");
+        // The shell outlives its own child here on purpose: kill() is
+        // TerminateProcess, which never takes a tree with it.
+        for kid in kids {
+            kill(kid);
+        }
+        wait_until(false);
+
+        let _ = shell.kill();
+        let _ = shell.wait();
     }
 }

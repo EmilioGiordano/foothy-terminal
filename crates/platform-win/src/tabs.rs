@@ -6,9 +6,9 @@ use input::Key;
 use input::field::Field;
 use layout::Rect;
 use layout::icon::{self, Icon, Place};
-use layout::tabs::{Strip, TabId};
+use layout::tabs::{Closed, Strip, TabId};
 
-use crate::panes::Panes;
+use crate::panes::{Panes, Shell};
 use crate::session::{self, Session};
 use crate::sidebar::Item;
 
@@ -145,20 +145,6 @@ pub fn new_tab_dir(
             )),
         )
     }
-}
-
-pub fn close_message(title: &str) -> String {
-    format!("\"{title}\" still has a command running. Closing the tab ends it.\n\nClose it anyway?")
-}
-
-pub fn close_window_message(panes: usize, tabs: usize) -> String {
-    let running = match (panes, tabs) {
-        (1, _) => "1 pane is still running a command".to_string(),
-        (panes, 1) => format!("{panes} panes are still running commands"),
-        (panes, tabs) => format!("{panes} panes in {tabs} tabs are still running commands"),
-    };
-    let ends = if panes == 1 { "it" } else { "them" };
-    format!("{running}. Closing the window ends {ends}.\n\nClose anyway?")
 }
 
 pub struct Pumped {
@@ -416,11 +402,11 @@ impl Tabs {
         self.strip.move_to(id, index)
     }
 
-    /// Returns false for the last tab, which the caller closes by exiting.
-    pub fn close(&mut self, active: &mut Panes, id: TabId) -> bool {
+    pub fn close(&mut self, active: &mut Panes, id: TabId) -> Closed {
         let was = self.strip.active();
-        if !self.strip.close(id) {
-            return false;
+        match self.strip.close(id) {
+            Closed::Done => {}
+            refused => return refused,
         }
         self.meta.remove(&id);
         if self.rename.as_ref().is_some_and(|r| r.tab == id) {
@@ -428,7 +414,7 @@ impl Tabs {
         }
         if id != was {
             self.background.remove(&id);
-            return true;
+            return Closed::Done;
         }
         let now = self.strip.active();
         if let Some(incoming) = self.background.remove(&now) {
@@ -438,7 +424,7 @@ impl Tabs {
             meta.activity = false;
             meta.unseen = false;
         }
-        true
+        Closed::Done
     }
 
     /// Hidden tabs are drained too: a ConPTY nobody reads blocks its child.
@@ -481,7 +467,8 @@ impl Tabs {
         for id in emptied {
             self.close(active, id);
         }
-        let switched = front && active.is_empty() && self.close(active, self.strip.active());
+        let switched =
+            front && active.is_empty() && self.close(active, self.strip.active()) == Closed::Done;
         Reaped { any, switched }
     }
 
@@ -499,13 +486,13 @@ impl Tabs {
         }
     }
 
-    pub fn shell_pids(&self, active: &Panes, id: TabId) -> Vec<u32> {
+    pub fn shells(&self, active: &Panes, id: TabId) -> Vec<Shell> {
         if id == self.strip.active() {
-            active.shell_pids()
+            active.shells()
         } else {
             self.background
                 .get(&id)
-                .map(Panes::shell_pids)
+                .map(Panes::shells)
                 .unwrap_or_default()
         }
     }
@@ -533,6 +520,7 @@ mod tests {
             term: Terminal::with_cursor(TermSize::new(20, 5), CursorShape::Beam),
             pty: None,
             ending: None,
+            started: None,
             number: 1,
             title: tag.to_string(),
             cwd: Some(dir(tag)),
@@ -767,25 +755,29 @@ mod tests {
     #[test]
     fn closing_a_hidden_tab_leaves_the_screen_alone() {
         let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
-        assert!(tabs.close(&mut active, ids[0]));
+        assert_eq!(tabs.close(&mut active, ids[0]), Closed::Done);
         assert_eq!(tabs.len(), 2);
         assert_eq!(tabs.active(), ids[2]);
         assert_eq!(tag(&active), "c");
         assert_eq!(titles(&mut tabs, &active), ["b", "c"]);
         check(&mut tabs, &active);
-        assert!(!tabs.close(&mut active, ids[0]), "it is already gone");
+        assert_eq!(
+            tabs.close(&mut active, ids[0]),
+            Closed::NoSuchTab,
+            "it is already gone"
+        );
     }
 
     #[test]
     fn closing_the_tab_on_screen_shows_its_neighbour() {
         let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
         tabs.activate(&mut active, ids[1]);
-        assert!(tabs.close(&mut active, ids[1]));
+        assert_eq!(tabs.close(&mut active, ids[1]), Closed::Done);
         assert_eq!(tabs.active(), ids[2], "the tab after it");
         assert_eq!(tag(&active), "c");
         check(&mut tabs, &active);
 
-        assert!(tabs.close(&mut active, ids[2]));
+        assert_eq!(tabs.close(&mut active, ids[2]), Closed::Done);
         assert_eq!(tag(&active), "a", "the tab before, when none follows");
         check(&mut tabs, &active);
     }
@@ -793,9 +785,31 @@ mod tests {
     #[test]
     fn the_last_tab_does_not_close() {
         let (mut tabs, mut active, ids) = strip_of(&["a"]);
-        assert!(!tabs.close(&mut active, ids[0]));
+        assert_eq!(tabs.close(&mut active, ids[0]), Closed::LastTab);
         assert_eq!(tabs.len(), 1);
         assert_eq!(tag(&active), "a");
+        check(&mut tabs, &active);
+    }
+
+    /// `Closed::LastTab` exits the window: a confirmed close naming a tab that
+    /// has since gone must never be answered with it.
+    #[test]
+    fn a_confirmed_close_of_a_tab_that_is_gone_is_not_the_last_tab() {
+        let (mut tabs, mut active, ids) = strip_of(&["a", "b"]);
+        assert_eq!(tabs.close(&mut active, ids[0]), Closed::Done);
+        assert_eq!(tabs.len(), 1, "one tab is left, as after a reap");
+        assert_eq!(
+            tabs.close(&mut active, ids[0]),
+            Closed::NoSuchTab,
+            "the tab the question named is gone"
+        );
+        assert_eq!(
+            tabs.close(&mut active, 99),
+            Closed::NoSuchTab,
+            "a tab that never existed"
+        );
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tag(&active), "b");
         check(&mut tabs, &active);
     }
 
@@ -898,7 +912,7 @@ mod tests {
     fn closing_the_tab_on_screen_clears_the_flag_of_the_one_that_replaces_it() {
         let (mut tabs, mut active, ids) = strip_of(&["a", "b"]);
         tabs.meta.get_mut(&ids[0]).unwrap().activity = true;
-        assert!(tabs.close(&mut active, ids[1]));
+        assert_eq!(tabs.close(&mut active, ids[1]), Closed::Done);
         assert!(!tabs.items(&active)[0].activity);
     }
 
@@ -1022,16 +1036,16 @@ mod tests {
         let mut tabs = Tabs::new(None);
         let first = tabs.active();
         let mut active = shell(&["/D", "/K"]);
-        let hidden_pid = active.shell_pids();
+        let hidden = active.shells();
         let second = tabs.add(&mut active, shell(&["/D", "/K"]));
-        let shown_pid = active.shell_pids();
+        let shown = active.shells();
 
-        assert_eq!(hidden_pid.len(), 1);
-        assert_eq!(shown_pid.len(), 1);
-        assert_ne!(hidden_pid, shown_pid);
-        assert_eq!(tabs.shell_pids(&active, first), hidden_pid);
-        assert_eq!(tabs.shell_pids(&active, second), shown_pid);
-        assert_eq!(tabs.shell_pids(&active, 99), Vec::<u32>::new());
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(shown.len(), 1);
+        assert_ne!(hidden, shown);
+        assert_eq!(tabs.shells(&active, first), hidden);
+        assert_eq!(tabs.shells(&active, second), shown);
+        assert_eq!(tabs.shells(&active, 99), Vec::new());
     }
 
     #[test]
@@ -1330,7 +1344,7 @@ mod tests {
         let (mut tabs, mut active, ids) = strip_of(&["a", "b", "c"]);
         tabs.rename_start(&active);
         type_in(&mut tabs, "!");
-        assert!(tabs.close(&mut active, ids[2]));
+        assert_eq!(tabs.close(&mut active, ids[2]), Closed::Done);
         assert_eq!(tabs.renaming(), None);
         assert!(
             !tabs.rename_key(&Key::Char('x')),
@@ -1341,7 +1355,11 @@ mod tests {
 
         tabs.rename_start(&active);
         type_in(&mut tabs, "!");
-        assert!(tabs.close(&mut active, ids[0]), "a hidden tab");
+        assert_eq!(
+            tabs.close(&mut active, ids[0]),
+            Closed::Done,
+            "a hidden tab"
+        );
         assert_eq!(tabs.renaming(), Some(0), "another tab closing ends nothing");
         assert!(tabs.rename_confirm());
         assert_eq!(titles(&mut tabs, &active), ["b!"]);
@@ -1565,35 +1583,6 @@ mod tests {
         assert!(note.is_some());
     }
 
-    #[test]
-    fn the_question_names_the_tab_and_what_closing_does() {
-        assert_eq!(
-            close_message("foothy"),
-            "\"foothy\" still has a command running. Closing the tab ends it.\n\nClose it anyway?"
-        );
-    }
-
-    #[test]
-    fn the_window_question_counts_what_closing_would_end() {
-        assert_eq!(
-            close_window_message(1, 1),
-            "1 pane is still running a command. Closing the window ends it.\n\nClose anyway?"
-        );
-        assert_eq!(
-            close_window_message(3, 1),
-            "3 panes are still running commands. Closing the window ends them.\n\nClose anyway?"
-        );
-        assert_eq!(
-            close_window_message(4, 2),
-            "4 panes in 2 tabs are still running commands. Closing the window ends them.\n\nClose anyway?"
-        );
-        assert_eq!(
-            close_window_message(1, 3),
-            "1 pane is still running a command. Closing the window ends it.\n\nClose anyway?",
-            "one pane names no tab count, whatever the tab it sits in"
-        );
-    }
-
     fn names(session: &Session) -> Vec<&str> {
         session
             .tabs
@@ -1645,7 +1634,7 @@ mod tests {
         assert_eq!(folders(&saved), ["a", "c", "b"]);
         assert_eq!(saved.active, 0);
 
-        assert!(tabs.close(&mut active, ids[1]));
+        assert_eq!(tabs.close(&mut active, ids[1]), Closed::Done);
         let saved = tabs.snapshot(&active);
         assert_eq!(folders(&saved), ["a", "c"]);
         assert_eq!(names(&saved), ["-", "build"]);
@@ -1702,7 +1691,7 @@ mod tests {
         check(&mut tabs, &active);
 
         assert!(tabs.move_up());
-        assert!(tabs.close(&mut active, ids[0]));
+        assert_eq!(tabs.close(&mut active, ids[0]), Closed::Done);
         assert_eq!(titles(&mut tabs, &active), ["b", "d", "c"]);
         assert!(tabs.activate(&mut active, ids[1]));
         assert_eq!(tag(&active), "b");
@@ -1747,7 +1736,7 @@ mod tests {
         let (mut tabs, mut active) = Tabs::restored(None, built, 0).unwrap();
         let first = tabs.id_at(0).unwrap();
 
-        assert!(tabs.close(&mut active, first));
+        assert_eq!(tabs.close(&mut active, first), Closed::Done);
         tabs.add(&mut active, tagged("c"));
         wire.say(b"done");
         assert!(tabs.pump(&mut active, Instant::now()).flagged);
@@ -1818,12 +1807,7 @@ mod tests {
         assert_eq!(restored.snapshot(&front), saved);
         assert_eq!(titles(&mut restored, &front), ["notes", "left"]);
         assert_eq!(front.len(), 1);
-        assert_eq!(
-            restored
-                .shell_pids(&front, restored.id_at(1).unwrap())
-                .len(),
-            2
-        );
+        assert_eq!(restored.shells(&front, restored.id_at(1).unwrap()).len(), 2);
 
         drop((restored, front));
         let _ = std::fs::remove_dir_all(&root);

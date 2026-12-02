@@ -45,7 +45,7 @@ fn pairs() -> Vec<(String, Colors)> {
 
 fn line(name: &str, c: &ChromeColors) -> String {
     format!(
-        "  {name:<34} bg {:06x} active {:06x} hover {:06x} accent {:06x} title {:06x}/{:06x} muted {:06x} button {:06x} divider {:06x} close {:06x}/{:06x} header {:06x}/{:06x} idle {:06x}/{:06x} tip {:06x} active-ink {:06x}/{:06x}",
+        "  {name:<34} bg {:06x} active {:06x} hover {:06x} accent {:06x} title {:06x}/{:06x} muted {:06x} button {:06x} divider {:06x} close {:06x}/{:06x} danger {:06x} header {:06x}/{:06x} idle {:06x}/{:06x} tip {:06x} active-ink {:06x}/{:06x}",
         c.background,
         c.row_active,
         c.row_hover,
@@ -57,6 +57,7 @@ fn line(name: &str, c: &ChromeColors) -> String {
         c.divider,
         c.close_text,
         c.close_hover,
+        c.danger,
         c.header_text,
         c.header_focused,
         c.header_text_idle,
